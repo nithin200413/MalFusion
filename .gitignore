@@ -1,0 +1,51 @@
+# ---- Python ----
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# ---- Django ----
+db.sqlite3
+.env
+.env.local
+staticfiles/
+media/
+
+# ---- Virtual environments ----
+.venv/
+venv/
+env/
+
+# ---- Secrets & local config ----
+credentials.md
+
+# ---- Legacy Flask files at the repo root (not the Django project) ----
+/app.py
+/Accuracy.txt
+/ExtraTree_malware.pkl
+/logic_malware.pkl
+/random_forest_model.pkl
+/stacking_model.pkl
+/upload.csv
+/windows_analyzer.py
+/apk testing/
+/model/
+/static/
+/templates/
+/test_data/
+
+# ---- Tooling & IDE ----
+.kiro/
+.playwright-mcp/
+/ui-check/
+*.pkl
+
+# ---- Vercel ----
+.vercel/
+
+# ---- Logs ----
+*.log
