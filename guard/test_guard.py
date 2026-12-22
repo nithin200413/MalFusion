@@ -1,5 +1,6 @@
 """python -m unittest test_guard   (never changes the firewall)"""
 import json
+import shutil
 import tempfile
 import unittest
 from collections import namedtuple
@@ -8,6 +9,7 @@ from unittest import mock
 
 import guard_cloud as cloud
 import guard_core as core
+import guard_watch as watch
 
 Addr = namedtuple("Addr", "ip port")
 Conn = namedtuple("Conn", "raddr pid")
@@ -142,6 +144,110 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(cloud.Cloud(c.path).token, "mfd_secret")
         c.path.write_bytes(b"damaged")
         self.assertFalse(cloud.Cloud(c.path).signed_in)
+
+
+class WatchTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    # ---------------------------------------------------------------- downloads
+    def test_only_new_and_finished_downloads(self):
+        (self.dir / "old.exe").write_bytes(b"MZ")
+        w = watch.DownloadWatch((".exe", ".apk"), str(self.dir))
+        self.assertEqual(w.poll(), [])
+        new = self.dir / "New.EXE"
+        new.write_bytes(b"MZ")
+        (self.dir / "photo.jpg").write_bytes(b"x")
+        (self.dir / "folder.exe").mkdir()
+        self.assertEqual(w.poll(), [])
+        new.write_bytes(b"MZ more")  # still downloading
+        self.assertEqual(w.poll(), [])
+        self.assertEqual(w.poll(), [str(new)])
+        self.assertEqual(w.poll(), [])
+        new.write_bytes(b"a different file")
+        self.assertEqual([w.poll(), w.poll()], [[], [str(new)]])
+        w.reset()  # switched off and on: what is there now is not uploaded
+        (self.dir / "later.apk").write_bytes(b"PK")
+        self.assertEqual([w.poll(), w.poll(), w.poll()], [[], [], []])
+
+    def test_recycle_refuses_a_replaced_file(self):
+        path = self.dir / "a.exe"
+        path.write_bytes(b"scanned")
+        before = watch.stamp(str(path))
+        path.write_bytes(b"another file")
+        with mock.patch.object(watch.ctypes.windll.shell32, "SHFileOperationW") as remove:
+            self.assertFalse(watch.recycle(str(path), before))
+            self.assertFalse(watch.recycle("a.exe", before))
+            remove.assert_not_called()
+        self.assertTrue(path.exists())
+
+    # ---------------------------------------------------------------- startup
+    def test_program_in_a_command_line(self):
+        folder = self.dir / "My App"
+        folder.mkdir()
+        exe = folder / "run.exe"
+        exe.write_bytes(b"MZ")
+        for command in (f'"{exe}" /background', f"{exe} /background", str(exe)[:-4] + " -x", f"\\??\\{exe}"):
+            self.assertEqual(watch.program_of(command).lower(), str(exe).lower(), command)
+        self.assertTrue(watch.program_of("rundll32.exe a.dll,Start").lower().endswith("system32\\rundll32.exe"))
+        self.assertTrue(watch.program_of(r"\SystemRoot\System32\cmd.exe").lower().endswith("windows\\system32\\cmd.exe"))
+
+    def test_startup_judgement(self):
+        exe = self.dir / "a.exe"
+        exe.write_bytes(b"MZ")
+
+        def level(path, signed, name="x"):
+            return watch.assess(watch.StartupItem(name, "Registry", str(path), str(path)), signed, "Someone").level
+        self.assertEqual([level(exe, True), level(exe, False), level(exe, None)], ["ok", "warning", "notice"])
+        self.assertEqual(level(self.dir / "missing.exe", None), "notice")
+        self.assertEqual(level(core.SYSTEM32 / "mshta.exe", True), "warning")
+        self.assertEqual(level(exe, True, "AnyDesk"), "warning")
+
+    def test_new_startup_entry_is_reported_once(self):
+        exe = self.dir / "a.exe"
+        exe.write_bytes(b"MZ")
+        signatures = mock.Mock()
+        signatures.details.return_value = (False, "")
+        entry = watch.StartupItem("Updater", "Registry", str(exe))
+        w = watch.StartupWatch(signatures)
+        with mock.patch.object(watch, "quick_items", side_effect=[[], [entry], [entry]]):
+            self.assertEqual(w.poll(), [])
+            events = w.poll()
+            self.assertEqual([(e.kind, e.program, e.ask) for e in events], [("startup", "Updater", True)])
+            self.assertEqual(w.poll(), [])
+
+    def test_real_startup_list_can_be_read(self):
+        self.assertIsInstance(watch.quick_items(), list)
+
+    # ---------------------------------------------------------------- bank page during remote access
+    def test_bank_page_during_remote_access(self):
+        tool = core.Event("", 0, "AnyDesk.exe", r"C:\x\AnyDesk.exe", 5, kind="remote", tool="AnyDesk")
+        w = watch.BankWatch()
+        with mock.patch.object(watch, "browser_titles", return_value=["News", "HDFC Bank NetBanking - Chrome"]) as titles:
+            self.assertEqual(w.poll([], 0), [])
+            titles.assert_not_called()  # titles are not even read without remote access
+            self.assertEqual([(e.kind, e.level, e.tool) for e in w.poll([tool], 0)], [("screen", "danger", "AnyDesk")])
+            self.assertNotIn("HDFC", repr(w.poll([tool], 700)) + repr(w.__dict__))
+            self.assertEqual(w.poll([tool], 1000), [])
+            self.assertEqual(len(w.poll([tool], 2000)), 1)
+        with mock.patch.object(watch, "browser_titles", return_value=["River bank walks", "Inbox"]):
+            self.assertEqual(w.poll([tool], 9000), [])
+
+    def test_both_new_uploads_and_title_reading_are_off_at_first(self):
+        data = core.Store(self.dir / "s.json").data
+        self.assertEqual((data["downloads"], data["banking"]), (False, False))
+
+    def test_signature_details_of_many_files(self):
+        plain = self.dir / "plain & 'quoted' (1).exe"
+        plain.write_bytes(b"MZ")
+        signed = str(core.SYSTEM32 / "notepad.exe")
+        s = core.Signatures()
+        s.load_many([str(plain), signed, str(self.dir / "missing.exe")])
+        self.assertEqual(len(s._cache), 2)
+        self.assertEqual(s.details(signed)[0], True)
+        self.assertIn("Microsoft", s.details(signed)[1])
+        self.assertIn(s.details(str(plain)), [(False, ""), (None, "")])
 
 
 if __name__ == "__main__":

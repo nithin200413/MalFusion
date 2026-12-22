@@ -75,7 +75,8 @@ class Store:
     def __init__(self, path: Path = DATA_DIR / "settings.json"):
         self.path = path
         self.data = {"home": "", "strict": False, "server": "http://127.0.0.1:8000",
-                     "allowed_ips": [], "allowed_programs": []}
+                     "allowed_ips": [], "allowed_programs": [],
+                     "downloads": False, "banking": False}  # both need the user's consent, so off at first
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.data.update({k: v for k, v in saved.items() if k in self.data and type(v) is type(self.data[k])})
@@ -102,30 +103,57 @@ class Signatures:
     def __init__(self):
         self._cache = {}
 
-    def signed(self, path: str) -> bool | None:
-        """True = valid signature, False = none or broken, None = could not be checked."""
+    @staticmethod
+    def _key(path: str):
         try:
             stat = os.stat(path)
         except OSError:
             return None
-        key = (path.lower(), stat.st_mtime_ns, stat.st_size)
+        return path.lower(), stat.st_mtime_ns, stat.st_size
+
+    def signed(self, path: str) -> bool | None:
+        """True = valid signature, False = none or broken, None = could not be checked."""
+        return self.details(path)[0]
+
+    def details(self, path: str) -> tuple[bool | None, str]:
+        """(signed, publisher name)"""
+        key = self._key(path)
+        if key is None:
+            return None, ""
         if key not in self._cache:
-            self._cache[key] = self._check(path)
+            self._cache[key] = self._check([path])[0]
         return self._cache[key]
 
+    def load_many(self, paths: list[str]):
+        """Check many programs with one PowerShell: starting it takes longer than checking a file."""
+        todo = {key: path for path in paths if (key := self._key(path)) and key not in self._cache}
+        keys = list(todo)
+        for i in range(0, len(keys), 60):
+            part = keys[i:i + 60]
+            self._cache.update(zip(part, self._check([todo[k] for k in part])))
+
     @staticmethod
-    def _check(path: str) -> bool | None:
-        # The path travels in an environment variable, so a hostile file name cannot inject commands.
-        env = {**os.environ, "GUARD_FILE": path}
+    def _check(paths: list[str]) -> list[tuple[bool | None, str]]:
+        # The paths travel in an environment variable, so a hostile file name cannot inject commands.
+        # "|" cannot occur in a file name.
+        unknown = [(None, "")] * len(paths)
+        env = {**os.environ, "GUARD_FILES": "|".join(paths)}
         env.pop("PSModulePath", None)  # a PowerShell 7 parent would otherwise break module loading
         try:
             out = subprocess.run(
                 [str(SYSTEM32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"), "-NoProfile", "-NonInteractive",
-                 "-Command", "(Get-AuthenticodeSignature -LiteralPath $env:GUARD_FILE).Status"],
-                env=env, capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW).stdout.strip()
+                 "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $env:GUARD_FILES -split '\\|' | "
+                 "ForEach-Object { $s = Get-AuthenticodeSignature -LiteralPath $_; $n = if ($s.SignerCertificate) { "
+                 "$s.SignerCertificate.GetNameInfo('SimpleName', $false) }; \"$($s.Status)|$n\" }"],
+                env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30 + 2 * len(paths),
+                creationflags=NO_WINDOW).stdout
         except (OSError, subprocess.SubprocessError):
-            return None
-        return None if out in ("", "UnknownError") else out == "Valid"
+            return unknown
+        rows = [line.strip().partition("|") for line in out.splitlines() if line.strip()]
+        if len(rows) != len(paths):
+            return unknown
+        return [(None if status in ("", "UnknownError") else status == "Valid", name if status == "Valid" else "")
+                for status, _, name in rows]
 
 
 class BlockList:
@@ -196,7 +224,9 @@ class Event:
     foreign: bool = False
     level: str = "ok"  # ok | notice | warning | danger
     reasons: list[str] = field(default_factory=list)
-    kind: str = "address"  # address | remote (a remote-access program) | rdp (incoming Remote Desktop)
+    # address | remote (a remote-access program) | rdp (incoming Remote Desktop) | screen (bank page during remote
+    # access) | download | startup
+    kind: str = "address"
     tool: str = ""
     event_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
@@ -303,11 +333,13 @@ class RemoteWatch:
         self.store = store
         self.products: dict[str, tuple[str, bool]] = {}  # path -> (product or '', renamed)
         self.active: set[str] = set()
+        self.connected: list[Event] = []  # remote access that is on the internet right now, allowed or not
         self.lock = threading.Lock()
 
     def reset(self):
         with self.lock:
             self.active.clear()
+            self.connected = []
 
     def identify(self, name: str, path: str) -> tuple[str, bool]:
         key = (path or name).lower()
@@ -324,14 +356,17 @@ class RemoteWatch:
             tool, renamed = self.identify(name, path)
             if tool:
                 running.setdefault((path or name).lower(), (tool, renamed, name, path, []))[4].append(process.pid)
-        events, current = [], set()
+        events, current, online = [], set(), []
         for key, (tool, renamed, name, path, pids) in running.items():
             current.add(key)
+            event = Event("", 0, name, path, pids[0], level="warning", kind="remote", tool=tool)
+            on_internet = any(c.pid in pids and c.raddr and is_public(c.raddr.ip.split("%")[0]) for c in connections)
+            if on_internet:
+                online.append(event)
             if key in self.active:
                 continue
-            event = Event("", 0, name, path, pids[0], level="warning", kind="remote", tool=tool)
             event.reasons.append(f"{tool} can let another person see and control this screen.")
-            if any(c.pid in pids and c.raddr and is_public(c.raddr.ip.split("%")[0]) for c in connections):
+            if on_internet:
                 event.reasons.append("It is connected to the internet now. That does not prove someone is watching.")
             if renamed:
                 event.level = "danger"
@@ -346,13 +381,16 @@ class RemoteWatch:
                 except ValueError:
                     continue
                 key = "rdp:" + ip
-                if key not in self.active and key not in current:
-                    events.append(Event(ip, conn.raddr.port, "Windows Remote Desktop", "", conn.pid or 0,
-                                        geoip.country(ip, GEO_TABLE), level="danger", kind="rdp", tool="Remote Desktop",
-                                        reasons=["Another computer is connected to this PC through Remote Desktop."]))
+                if key not in current:
+                    event = Event(ip, conn.raddr.port, "Windows Remote Desktop", "", conn.pid or 0,
+                                  geoip.country(ip, GEO_TABLE), level="danger", kind="rdp", tool="Remote Desktop",
+                                  reasons=["Another computer is connected to this PC through Remote Desktop."])
+                    online.append(event)
+                    if key not in self.active:
+                        events.append(event)
                 current.add(key)
         with self.lock:
-            self.active = current
+            self.active, self.connected = current, online
         return events
 
 

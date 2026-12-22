@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -14,9 +15,12 @@ from tkinter import filedialog, messagebox, ttk
 import customtkinter as ctk
 
 import guard_core as core
+import guard_watch as watch
 from guard_cloud import SCAN_TYPES, Cloud, CloudError, clean_server
 
 POLL_SECONDS = 2
+MAX_SCAN_BYTES = 100 * 1024 * 1024
+STARTUP_SECONDS = 20  # how often to look for new startup entries
 CHECK_SECONDS = 300  # how often to ask the website whether this PC is still signed in
 # Same palette as the website
 BG, SIDE, CARD, LINE = "#070b14", "#0a101d", "#0e1524", "#2a3752"
@@ -48,13 +52,20 @@ def card(parent, **kw):
 
 class App:
     PAGES = (("overview", "Overview"), ("connections", "Connections"), ("scan", "Scan a file"),
-             ("blocked", "Blocked"), ("settings", "Settings"))
+             ("startup", "Startup"), ("blocked", "Blocked"), ("settings", "Settings"))
 
     def __init__(self, root: ctk.CTk):
         self.root = root
         self.store, self.blocklist, self.cloud = core.Store(), core.BlockList(), Cloud()
-        self.monitor = core.Monitor(self.store, self.blocklist, core.Signatures())
+        self.signatures = core.Signatures()
+        self.monitor = core.Monitor(self.store, self.blocklist, self.signatures)
         self.remote = core.RemoteWatch(self.store)
+        self.new_startup, self.bank = watch.StartupWatch(self.signatures), watch.BankWatch()
+        self.downloads = watch.DownloadWatch(SCAN_TYPES)
+        self.startup_items: dict[str, watch.StartupItem] = {}
+        self.startup_state = ""  # "" | loading | ready
+        self.report_urls: dict[str, str] = {}
+        self.stamps: dict[str, watch.Stamp] = {}  # event id -> which version of a download was scanned
         self.results: queue.Queue = queue.Queue()  # worker threads talk to the window only through this
         self.outbox: deque = deque(maxlen=500)     # (event, action) waiting to be sent to the website
         self.waiting: list[core.Event] = []
@@ -72,6 +83,7 @@ class App:
         self._show_account()
         threading.Thread(target=self._watch, daemon=True).start()
         threading.Thread(target=self._send_alerts, daemon=True).start()
+        threading.Thread(target=self._scan_downloads, daemon=True).start()
         root.after(300, self._drain)
 
     # ================================================================ layout
@@ -93,7 +105,7 @@ class App:
         side = self.side = ctk.CTkFrame(self.root, fg_color=SIDE, corner_radius=0, width=210)
         side.grid(row=0, column=0, sticky="ns")
         side.grid_propagate(False)
-        side.grid_rowconfigure(7, weight=1)
+        side.grid_rowconfigure(9, weight=1)
         side.grid_columnconfigure(0, weight=1)
         label(side, "MalFusion", 20, ACCENT, True).grid(row=0, column=0, sticky="w", padx=20, pady=(8 if self.compact else 22, 0))
         label(side, "Guard for Windows", 12, MUTED).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 4 if self.compact else 18))
@@ -104,7 +116,7 @@ class App:
                                           hover_color="#1a2438", font=(FONT, 14), command=lambda k=key: self._show(k))
             self.nav[key].grid(row=i + 2, column=0, sticky="ew", padx=12, pady=1 if self.compact else 2)
         account = ctk.CTkFrame(side, fg_color="transparent")
-        account.grid(row=8, column=0, sticky="ew", padx=16, pady=8 if self.compact else 18)
+        account.grid(row=10, column=0, sticky="ew", padx=16, pady=8 if self.compact else 18)
         self.account_text = label(account, "", 12, MUTED, wraplength=170)
         self.account_text.pack(anchor="w", pady=(0, 4 if self.compact else 8))
         self.account_button = button(account, "Sign out", self._account_clicked)
@@ -142,6 +154,7 @@ class App:
             table.column(key, width=int(width * ctk.ScalingTracker.get_window_scaling(self.root)), minwidth=50, anchor="w")
         for level, color in COLORS.items():
             table.tag_configure(level, foreground=color)
+        table.tag_configure("off", foreground=MUTED)
         bar = ctk.CTkScrollbar(frame, command=table.yview, fg_color=CARD, button_color=LINE)
         table.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y", padx=(0, 4), pady=8)
@@ -152,6 +165,8 @@ class App:
         self.pages[key].tkraise()
         for name, item in self.nav.items():
             item.configure(fg_color="#14263a" if name == key else "transparent", text_color=ACCENT if name == key else TEXT)
+        if key == "startup" and not self.startup_state:
+            self._load_startup()
 
     # ---------------------------------------------------------------- pages
     def _page_overview(self, page):
@@ -215,6 +230,22 @@ class App:
         self.scan_urls = {}
         self.scans.bind("<Double-1>", lambda _e: self._open_report())
 
+    def _page_startup(self, page):
+        self.startup_text = label(page, "Programs that start with Windows.", 13, MUTED, wraplength=560)
+        self.startup_text.pack(anchor="w", pady=(0, 10))
+        bar = ctk.CTkFrame(page, fg_color="transparent")
+        bar.pack(side="bottom", fill="x", pady=(12, 0))
+        for text, command in (("Scan file", self._scan_startup), ("Show in folder", self._show_startup),
+                              ("Windows startup settings", lambda: os.startfile("ms-settings:startupapps")),
+                              ("Refresh", self._load_startup)):
+            button(bar, text, command, width=10).pack(side="left", padx=(0, 8))
+        self.startup_detail = label(page, "Select an entry to see why it is marked.", 12, MUTED, wraplength=560)
+        self.startup_detail.pack(side="bottom", anchor="w", pady=(8, 0))
+        frame, self.startup = self._table(page, (("status", "Status", 90), ("name", "Name", 190), ("publisher", "Signed by", 160),
+                                                 ("source", "Started by", 140)))
+        frame.pack(fill="both", expand=True)
+        self.startup.bind("<<TreeviewSelect>>", lambda _e: self._startup_selected())
+
     def _page_blocked(self, page):
         label(page, "Addresses and programs that Guard blocked in Windows Firewall.", 13, MUTED).pack(anchor="w", pady=(0, 10))
         bar = ctk.CTkFrame(page, fg_color="transparent")
@@ -245,6 +276,21 @@ class App:
         if self.store.data["strict"]:
             self.strict.select()
         self.strict.pack(anchor="w", padx=20, pady=(20, 6))
+
+        def switch(key, title, hint):
+            item = ctk.CTkSwitch(box, text=title, font=(FONT, 13), text_color=TEXT, progress_color=ACCENT,
+                                 button_color="#ffffff", fg_color=LINE)
+            if self.store.data[key]:
+                item.select()
+            item.pack(anchor="w", padx=20, pady=(14, 0))
+            label(box, hint, 12, MUTED, wraplength=440).pack(anchor="w", padx=(66, 20))
+            return item
+        self.auto_scan = switch("downloads", "Scan new programs and apps in my Downloads folder",
+                                "Each new APK, EXE, DLL or SYS file is uploaded to your MalFusion account, analysed and deleted "
+                                "there. Leave this off if you download private programs.")
+        self.banking = switch("banking", "Warn if a bank page is open during remote access",
+                              "While a remote-access program is connected, Guard reads the titles of your browser windows to "
+                              "notice bank pages. Titles stay on this PC and are not saved.")
         row = ctk.CTkFrame(box, fg_color="transparent")
         row.pack(fill="x", padx=20, pady=(14, 20))
         button(row, "Save", self._save_settings, "primary", width=110).pack(side="left")
@@ -269,7 +315,8 @@ class App:
             self._sign_out()
         self.server.delete(0, "end")
         self.server.insert(0, server)
-        self.store.data.update(home=home, strict=bool(self.strict.get()), server=server)
+        self.store.data.update(home=home, strict=bool(self.strict.get()), server=server,
+                               downloads=bool(self.auto_scan.get()), banking=bool(self.banking.get()))
         self.store.save()
         self._look_again()
         self.saved.configure(text="Saved")
@@ -282,6 +329,7 @@ class App:
         self.counts.update(seen=0, foreign=0)
         self.monitor.reset()
         self.remote.reset()
+        self.bank.reset()
 
     def _clear_allowed(self):
         self.store.data.update(allowed_ips=[], allowed_programs=[])
@@ -296,7 +344,7 @@ class App:
         else:
             self.paused.set()
             self.pause_button.configure(text="Resume")
-            self._set_status("Protection is paused", "Connections and remote-access programs are not being watched.", AMBER)
+            self._set_status("Protection is paused", "Connections, remote access, downloads and startup are not being watched.", AMBER)
 
     def _set_status(self, headline, detail, color):
         self.headline.configure(text=headline)
@@ -359,6 +407,8 @@ class App:
         for table in (self.recent, self.scans):
             table.delete(*table.get_children())
         self.scan_urls.clear()
+        self.report_urls.clear()
+        self.stamps.clear()
         self.counts["warnings"] = 0
         self._look_again()
         self.scan_text.configure(text="APK, EXE, DLL or SYS, up to 100 MB.", text_color=MUTED)
@@ -471,12 +521,62 @@ class App:
         note = " A clean result does not prove the file is safe." if result["verdict"] == "BENIGN" else ""
         self.scan_text.configure(text=f"{result['name']}: {title}, risk {result['risk']} of 100.{note}", text_color=color)
         level = {"MALWARE": "danger", "SUSPICIOUS": "warning"}.get(result["verdict"], "ok")
+        self._list_scan(result, title, level)
+
+    def _list_scan(self, result, title, level):
         row = self.scans.insert("", 0, tags=(level,), values=(time.strftime("%H:%M"), result["name"], title, result["risk"]))
         self.scan_urls[row] = result["url"]
 
     def _open_report(self):
         for row in self.scans.selection():
             webbrowser.open(self.scan_urls[row])
+
+    # ================================================================ startup programs
+    def _load_startup(self):
+        if self.startup_state == "loading":
+            return
+        self.startup_state = "loading"
+        self.startup_text.configure(text="Checking startup programs and their signatures...")
+        self._run("startup", lambda: watch.complete(watch.quick_items(), self.signatures, True))
+
+    def _got_startup(self, items):
+        self.startup_state = "ready"
+        self.startup.delete(*self.startup.get_children())
+        self.startup_items.clear()
+        if items is None:
+            self.startup_text.configure(text="The startup programs could not be read. Choose Refresh to try again.")
+            return
+        order = {"warning": 0, "notice": 1, "ok": 2}
+        for item in sorted(items, key=lambda i: (not i.enabled, order[i.level], i.name.lower())):
+            status = "Off" if not item.enabled else {"warning": "Check this", "notice": "Unclear", "ok": "OK"}[item.level]
+            row = self.startup.insert("", "end", tags=(item.level if item.enabled else "off",),
+                                      values=(status, item.name, item.publisher or "-", item.source))
+            self.startup_items[row] = item
+        marked = sum(i.enabled and i.level == "warning" for i in items)
+        self.startup_text.configure(text=f"{len(items)} entries, {marked} worth checking. A mark is a reason to look, "
+                                    "not proof of malware. Services of Windows itself are not listed.")
+
+    def _startup_selected(self):
+        for row in self.startup.selection():
+            item = self.startup_items[row]
+            self.startup_detail.configure(text=" ".join(item.reasons + [f"Command: {item.command[:200]}"]))
+
+    def _scan_startup(self):
+        for row in self.startup.selection():
+            path = self.startup_items[row].path
+            if not os.path.isfile(path) or not path.lower().endswith(SCAN_TYPES):
+                messagebox.showinfo("MalFusion Guard", "This entry has no program file that can be scanned.")
+            elif messagebox.askyesno("MalFusion Guard", f"Upload {os.path.basename(path)} to your MalFusion account for a scan?"):
+                self._show("scan")
+                self._start_scan(path)
+
+    def _show_startup(self):
+        for row in self.startup.selection():
+            path = self.startup_items[row].path
+            if os.path.isfile(path):  # a file name cannot contain quotes, so this stays one argument
+                subprocess.Popen(f'"{core.SYSTEM32.parent / "explorer.exe"}" /select,"{path}"')
+            else:
+                messagebox.showinfo("MalFusion Guard", "The program file does not exist.")
 
     # ================================================================ worker threads
     def _run(self, kind, function):
@@ -490,7 +590,7 @@ class App:
 
     def _watch(self):
         self.blocklist.load()
-        next_refresh = 0.0
+        next_refresh = next_startup = 0.0
         while True:
             if time.monotonic() >= next_refresh:
                 ok = self.blocklist.refresh()
@@ -498,10 +598,54 @@ class App:
             if self.unlocked.is_set() and not self.paused.is_set():
                 try:
                     self.results.put(("events", self.remote.poll()))  # first: it is quick and more urgent
+                    if self.store.data["banking"]:
+                        self.results.put(("notices", self.bank.poll(self.remote.connected)))
                     self.results.put(("events", self.monitor.poll()))
+                    if time.monotonic() >= next_startup:
+                        next_startup = time.monotonic() + STARTUP_SECONDS
+                        self.results.put(("notices", self.new_startup.poll()))
                 except Exception as exc:  # keep watching, but say so
                     self.results.put(("error", f"{type(exc).__name__}: {exc}"))
             time.sleep(POLL_SECONDS)
+
+    def _scan_downloads(self):
+        """Only while switched on, signed in and not paused. Files that arrive at other times are not uploaded later."""
+        waiting: list[tuple[str, int]] = []  # (path, failed attempts)
+        user = ""
+        while True:
+            time.sleep(POLL_SECONDS)
+            if not self.store.data["downloads"] or not self.unlocked.is_set() or self.paused.is_set() \
+                    or user != self.cloud.username:
+                self.downloads.reset()
+                waiting.clear()
+                user = self.cloud.username
+                if not self.store.data["downloads"] or not self.unlocked.is_set() or self.paused.is_set():
+                    continue
+            try:
+                waiting += [(path, 0) for path in self.downloads.poll()]
+            except Exception:
+                continue
+            if not waiting:
+                continue
+            path, tries = waiting.pop(0)
+            version = watch.stamp(path)
+            if version is None:
+                continue  # deleted or moved in the meantime
+            result, error = None, ""
+            if version[0] > MAX_SCAN_BYTES:
+                error = "larger than 100 MB, so it was not scanned"
+            else:
+                try:
+                    result = self.cloud.scan_file(path)
+                except CloudError as exc:
+                    if (exc.status in (0, 429) or exc.status >= 500) and tries < 5:
+                        waiting.append((path, tries + 1))
+                        time.sleep(20)
+                        continue
+                    error = str(exc)
+                except Exception as exc:
+                    error = f"the scan failed ({type(exc).__name__})"
+            self.results.put(("download", (user, path, version, result, error)))
 
     def _send_alerts(self):
         next_check = 0.0
@@ -558,6 +702,44 @@ class App:
                          "The list of malicious servers could not be loaded; other checks still work.", GREEN)
         for key in ("seen", "foreign", "warnings"):
             self.tiles[key].configure(text=str(self.counts[key]))
+
+    def _got_notices(self, events):
+        if not self.paused.is_set() and self.unlocked.is_set():
+            for event in events:
+                self._warn(event)
+
+    def _warn(self, event: core.Event):
+        """A warning that is not about a network connection, so it is not in the connections table."""
+        self.waiting.insert(0, event) if event.kind == "screen" else self.waiting.append(event)
+        self.counts["warnings"] += 1
+        self.tiles["warnings"].configure(text=str(self.counts["warnings"]))
+        self._record(event, "shown")
+
+    def _got_download(self, value):
+        user, path, version, result, error = value
+        if not self.unlocked.is_set() or user != self.cloud.username:
+            return  # belongs to an account that has signed out
+        name = os.path.basename(path)
+        if error:
+            self.scans.insert("", 0, tags=("notice",), values=(time.strftime("%H:%M"), f"{name}: {error}", "Not scanned", "-"))
+            return
+        title, _color = VERDICTS.get(result["verdict"], (result["verdict"], TEXT))
+        level = {"MALWARE": "danger", "SUSPICIOUS": "warning"}.get(result["verdict"], "ok")
+        self._list_scan(result, title, level)
+        if level == "ok":
+            return
+        event = core.Event("", 0, name[:255], path, 0, level=level, kind="download", reasons=[
+            f"MalFusion rates it {title.lower()}, risk {result['risk']} of 100.",
+            "A scan can be wrong. Open the report to see the reasons before you decide."])
+        self.report_urls[event.event_id], self.stamps[event.event_id] = result["url"], version
+        self._warn(event)
+
+    def _got_recycled(self, value):
+        event, ok = value
+        self._record(event, "removed" if ok else "failed")
+        if not ok:
+            messagebox.showwarning("MalFusion Guard", f"{event.program} was NOT removed. It may be open, already moved, or "
+                                   "changed since the scan. Do not open it.")
 
     def _got_error(self, text):
         self._set_status("Could not read connections", f"{text}. Trying again.", RED)
@@ -628,9 +810,11 @@ class App:
     def _record(self, event: core.Event, action: str):
         """Show a warning and the choice made in the overview, and queue both for the website."""
         names = {"shown": "Waiting for you", "allowed": "Allowed", "always": "Always allowed", "blocked": "Blocked",
-                 "closed": "Closed", "closed_blocked": "Closed and blocked", "failed": "Action failed"}
+                 "closed": "Closed", "closed_blocked": "Closed and blocked",
+                 "removed": "In Recycle Bin", "failed": "Action failed"}
         if not self.recent.exists(event.event_id):
-            what = {"remote": "Remote access", "rdp": "Remote Desktop"}.get(event.kind, LABELS[event.level])
+            what = {"remote": "Remote access", "rdp": "Remote Desktop", "screen": "Bank page open", "download": "Download",
+                    "startup": "New startup"}.get(event.kind, LABELS[event.level])
             self.recent.insert("", 0, iid=event.event_id, tags=(event.level,), values=(
                 time.strftime("%H:%M"), what, event.program, names[action]))
             for old in self.recent.get_children()[100:]:
@@ -642,15 +826,25 @@ class App:
 
     def _ask(self, event: core.Event):
         """The question. Closing it or pressing Escape allows it this time and changes nothing."""
-        remote = event.kind != "address"
-        title = "Someone may see or control this screen" if remote else (
-            "Known malicious server" if event.level == "danger" else "Suspicious foreign connection")
+        remote = event.kind in ("remote", "rdp")
+        title = {"remote": "Someone may see or control this screen", "rdp": "Someone may see or control this screen",
+                 "screen": "Stop: do not use your bank now", "startup": "New program in Windows startup",
+                 "download": "Dangerous download" if event.level == "danger" else "Suspicious download"}.get(
+            event.kind, "Known malicious server" if event.level == "danger" else "Suspicious foreign connection")
         headline = {"remote": f"{event.tool} is running",
                     "rdp": f"Remote Desktop connection from {event.ip} ({event.country or 'local or unknown'})",
+                    "screen": f"{event.tool} is connected while a bank or payment page is open",
+                    "startup": f"{event.program} will now start with Windows", "download": event.program,
                     }.get(event.kind, f"{event.program} is connected to {event.ip} ({event.country or 'unknown country'})")
-        advice = ("If a caller, message or website asked you to open this, close it: that is a common scam. "
+        advice = {
+            "screen": "Close the bank page, then close the remote program. Never read out or type an OTP or PIN while someone "
+                      "is connected. If money is missing, call your bank, and in India also 1930.",
+            "startup": "If you just installed this program, this is probably normal. If not, turn it off in Windows' startup "
+                       "settings and scan the file.",
+            "download": "Do not open the file unless you are sure where it came from. The Recycle Bin lets you get it back.",
+        }.get(event.kind) or (("If a caller, message or website asked you to open this, close it: that is a common scam. "
                   "Banks, Microsoft and the police never ask for it.") if remote else (
-            "Blocking stops every program on this PC from reaching this address. You can undo it under Blocked.")
+            "Blocking stops every program on this PC from reaching this address. You can undo it under Blocked."))
 
         win = self.dialog = ctk.CTkToplevel(self.root, fg_color=CARD)
         win.title("MalFusion Guard warning")
@@ -687,13 +881,23 @@ class App:
                 self.store.allow("allowed_programs", event.path.lower())
 
         # (text, style, action, recorded choice); None is recorded once the result is known
-        if event.kind == "remote":
+        if event.kind == "download":
+            choices = [("Move to Recycle Bin", "danger", lambda: self._recycle(event), None),
+                       ("Open report", "secondary", lambda: self._report_again(event), None),
+                       ("Keep the file", "secondary", None, "allowed")]
+        elif event.kind == "startup":
+            choices = [("Open startup settings", "primary", lambda: os.startfile("ms-settings:startupapps"), "shown"),
+                       ("I expected this", "secondary", None, "allowed")]
+        elif event.kind == "screen" and event.path:
+            choices = [(f"Close {event.tool} now", "danger", lambda: self._close(event, False), None),
+                       ("I trust this person", "secondary", None, "allowed")]
+        elif event.kind == "remote":
             choices = [("Close it now", "danger", lambda: self._close(event, False), None),
                        ("Allow this time", "secondary", None, "allowed")]
             if event.path:  # without a path there is nothing exact to block or to remember
                 choices.insert(1, ("Close and block", "secondary", lambda: self._close(event, True), None))
                 choices.append(("Always allow", "secondary", always, "always"))
-        elif event.kind == "rdp":
+        elif event.kind in ("rdp", "screen"):
             choices = [("Open Remote Desktop settings", "danger", lambda: os.startfile("ms-settings:remotedesktop"), "shown"),
                        ("I expected this", "secondary", None, "allowed")]
         else:
@@ -719,6 +923,14 @@ class App:
                 ok = False
             self.results.put(("changed", (target, block, ok, event)))
         threading.Thread(target=work, daemon=True).start()
+
+    def _recycle(self, event: core.Event):
+        self._run("recycled", lambda: (event, watch.recycle(event.path, self.stamps[event.event_id])))
+
+    def _report_again(self, event: core.Event):
+        """Show the report and keep the question open: reading is not a decision."""
+        webbrowser.open(self.report_urls[event.event_id])
+        self.root.after(1500, lambda: self.waiting.insert(0, event) if self.unlocked.is_set() else None)
 
     def _close(self, event: core.Event, block: bool):
         def work():
