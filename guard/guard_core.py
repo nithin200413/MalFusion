@@ -74,7 +74,7 @@ def windows_country() -> str:
 class Store:
     def __init__(self, path: Path = DATA_DIR / "settings.json"):
         self.path = path
-        self.data = {"home": "", "strict": False, "server": "http://127.0.0.1:8000",
+        self.data = {"home": "", "strict": False, "server": "https://malfusionguard.vercel.app",
                      "allowed_ips": [], "allowed_programs": [],
                      "downloads": False, "banking": False}  # both need the user's consent, so off at first
         try:
