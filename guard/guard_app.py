@@ -1,0 +1,758 @@
+"""MalFusion Guard window: overview, connections, file scans, blocked items and settings."""
+
+from __future__ import annotations
+
+import os
+import queue
+import sys
+import threading
+import time
+import webbrowser
+from collections import deque
+from tkinter import filedialog, messagebox, ttk
+
+import customtkinter as ctk
+
+import guard_core as core
+from guard_cloud import SCAN_TYPES, Cloud, CloudError, clean_server
+
+POLL_SECONDS = 2
+CHECK_SECONDS = 300  # how often to ask the website whether this PC is still signed in
+# Same palette as the website
+BG, SIDE, CARD, LINE = "#070b14", "#0a101d", "#0e1524", "#2a3752"
+TEXT, MUTED, ACCENT, ON_ACCENT = "#e6eaf2", "#9aa6bd", "#22d3ee", "#04121a"
+RED, AMBER, BLUE, GREEN = "#f87171", "#fbbf24", "#60a5fa", "#4ade80"
+COLORS = {"danger": RED, "warning": AMBER, "notice": BLUE, "ok": GREEN}
+LABELS = {"danger": "Known malicious", "warning": "Suspicious", "notice": "Foreign", "ok": "OK"}
+VERDICTS = {"MALWARE": ("Malware", RED), "SUSPICIOUS": ("Suspicious", AMBER), "BENIGN": ("Clean", GREEN)}
+FONT = "Segoe UI"
+
+
+def label(parent, text="", size=13, color=TEXT, bold=False, **kw):
+    return ctk.CTkLabel(parent, text=text, text_color=color, anchor="w", justify="left",
+                        font=(FONT, size, "bold" if bold else "normal"), **kw)
+
+
+def button(parent, text, command, kind="secondary", **kw):
+    style = {"primary": dict(fg_color=ACCENT, hover_color="#67e8f9", text_color=ON_ACCENT),
+             "danger": dict(fg_color="#b91c1c", hover_color="#dc2626", text_color="#ffffff"),
+             "secondary": dict(fg_color="transparent", hover_color="#1a2438", text_color=TEXT, border_width=1,
+                               border_color=LINE)}[kind]
+    return ctk.CTkButton(parent, text=text, command=command, height=36, corner_radius=8, font=(FONT, 13, "bold"),
+                         **{**style, **kw})
+
+
+def card(parent, **kw):
+    return ctk.CTkFrame(parent, fg_color=CARD, border_color=LINE, border_width=1, corner_radius=12, **kw)
+
+
+class App:
+    PAGES = (("overview", "Overview"), ("connections", "Connections"), ("scan", "Scan a file"),
+             ("blocked", "Blocked"), ("settings", "Settings"))
+
+    def __init__(self, root: ctk.CTk):
+        self.root = root
+        self.store, self.blocklist, self.cloud = core.Store(), core.BlockList(), Cloud()
+        self.monitor = core.Monitor(self.store, self.blocklist, core.Signatures())
+        self.remote = core.RemoteWatch(self.store)
+        self.results: queue.Queue = queue.Queue()  # worker threads talk to the window only through this
+        self.outbox: deque = deque(maxlen=500)     # (event, action) waiting to be sent to the website
+        self.waiting: list[core.Event] = []
+        self.asked: set[str] = set()
+        self.rows: dict[str, core.Event] = {}
+        self.counts = {"seen": 0, "foreign": 0, "warnings": 0}
+        self.dialog = None
+        self.login_id = 0
+        self.scanning = False
+        self.paused = threading.Event()
+        self.unlocked = threading.Event()  # set only while signed in: nothing is watched before that
+        self._build()
+        self._show("overview")
+        self._build_gate()
+        self._show_account()
+        threading.Thread(target=self._watch, daemon=True).start()
+        threading.Thread(target=self._send_alerts, daemon=True).start()
+        root.after(300, self._drain)
+
+    # ================================================================ layout
+    def _build(self):
+        self.root.title("MalFusion Guard")
+        # Fit and centre on the screen: with 150% display scaling a fixed size would run off the bottom.
+        scale = ctk.ScalingTracker.get_window_scaling(self.root)
+        screen_w, screen_h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        width, height = min(1020, int((screen_w - 40) / scale)), min(660, int((screen_h - 130) / scale))
+        self.root.geometry(f"{width}x{height}+{max(0, int((screen_w - width * scale) / 2))}"
+                           f"+{max(0, int((screen_h - 90 - height * scale) / 2))}")
+        self.compact = height < 540
+        self.root.minsize(min(820, width), min(390, height))
+        self.root.configure(fg_color=BG)
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+        self._style_tables()
+
+        side = self.side = ctk.CTkFrame(self.root, fg_color=SIDE, corner_radius=0, width=210)
+        side.grid(row=0, column=0, sticky="ns")
+        side.grid_propagate(False)
+        side.grid_rowconfigure(7, weight=1)
+        side.grid_columnconfigure(0, weight=1)
+        label(side, "MalFusion", 20, ACCENT, True).grid(row=0, column=0, sticky="w", padx=20, pady=(8 if self.compact else 22, 0))
+        label(side, "Guard for Windows", 12, MUTED).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 4 if self.compact else 18))
+        self.nav = {}
+        for i, (key, title) in enumerate(self.PAGES):
+            self.nav[key] = ctk.CTkButton(side, text=title, anchor="w", height=32 if self.compact else 40,
+                                          corner_radius=8, fg_color="transparent",
+                                          hover_color="#1a2438", font=(FONT, 14), command=lambda k=key: self._show(k))
+            self.nav[key].grid(row=i + 2, column=0, sticky="ew", padx=12, pady=1 if self.compact else 2)
+        account = ctk.CTkFrame(side, fg_color="transparent")
+        account.grid(row=8, column=0, sticky="ew", padx=16, pady=8 if self.compact else 18)
+        self.account_text = label(account, "", 12, MUTED, wraplength=170)
+        self.account_text.pack(anchor="w", pady=(0, 4 if self.compact else 8))
+        self.account_button = button(account, "Sign out", self._account_clicked)
+        self.account_button.pack(fill="x")
+
+        body = self.body = ctk.CTkFrame(self.root, fg_color=BG, corner_radius=0)
+        body.grid(row=0, column=1, sticky="nsew", padx=26, pady=10 if self.compact else 22)
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+        self.pages = {}
+        for key, title in self.PAGES:
+            page = self.pages[key] = ctk.CTkFrame(body, fg_color=BG, corner_radius=0)
+            page.grid(row=0, column=0, sticky="nsew")
+            label(page, title, 18 if self.compact else 24, bold=True).pack(anchor="w", pady=(0, 6 if self.compact else 14))
+            getattr(self, "_page_" + key)(page)
+
+    def _style_tables(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        scale = ctk.ScalingTracker.get_window_scaling(self.root)  # ttk does not follow the display scale itself
+        style.configure("Guard.Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT, borderwidth=0,
+                        rowheight=int(32 * scale), font=(FONT, -int(13 * scale)))  # negative = pixels
+        style.configure("Guard.Treeview.Heading", background="#141d30", foreground=MUTED, borderwidth=0, relief="flat",
+                        padding=8, font=(FONT, -int(12 * scale), "bold"))
+        style.map("Guard.Treeview", background=[("selected", "#1e3a5f")], foreground=[("selected", "#ffffff")])
+        style.map("Guard.Treeview.Heading", background=[("active", "#1a2438")])
+        style.layout("Guard.Treeview", [("Guard.Treeview.treearea", {"sticky": "nswe"})])
+
+    def _table(self, parent, columns, **kw):
+        frame = card(parent)
+        table = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings", style="Guard.Treeview",
+                             selectmode="browse", **kw)
+        for key, title, width in columns:
+            table.heading(key, text=title, anchor="w")
+            table.column(key, width=int(width * ctk.ScalingTracker.get_window_scaling(self.root)), minwidth=50, anchor="w")
+        for level, color in COLORS.items():
+            table.tag_configure(level, foreground=color)
+        bar = ctk.CTkScrollbar(frame, command=table.yview, fg_color=CARD, button_color=LINE)
+        table.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y", padx=(0, 4), pady=8)
+        table.pack(fill="both", expand=True, padx=(8, 0), pady=8)
+        return frame, table
+
+    def _show(self, key):
+        self.pages[key].tkraise()
+        for name, item in self.nav.items():
+            item.configure(fg_color="#14263a" if name == key else "transparent", text_color=ACCENT if name == key else TEXT)
+
+    # ---------------------------------------------------------------- pages
+    def _page_overview(self, page):
+        top = card(page)
+        top.pack(fill="x")
+        self.dot = label(top, "\u25cf", 30, GREEN)
+        self.dot.pack(side="left", padx=(20, 12), pady=4 if self.compact else 18)
+        texts = ctk.CTkFrame(top, fg_color="transparent")
+        texts.pack(side="left", fill="x", expand=True, pady=6 if self.compact else 16)
+        self.headline = label(texts, "Starting...", 18, bold=True)
+        self.headline.pack(anchor="w")
+        self.status = label(texts, "Reading the list of malicious servers.", 13, MUTED, wraplength=440)
+        self.status.pack(anchor="w")
+        self.pause_button = button(top, "Pause", self._toggle_pause, width=96)
+        self.pause_button.pack(side="right", padx=20)
+
+        row = ctk.CTkFrame(page, fg_color="transparent")
+        row.pack(fill="x", pady=8 if self.compact else 16)
+        self.tiles = {}
+        for i, (key, title) in enumerate((("seen", "Connections seen"), ("foreign", "Foreign"),
+                                          ("warnings", "Warnings"), ("blocked", "Blocked"))):
+            row.grid_columnconfigure(i, weight=1, uniform="tile")
+            tile = card(row)
+            tile.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0))
+            self.tiles[key] = label(tile, "0", 20 if self.compact else 28, bold=True)
+            self.tiles[key].pack(anchor="w", padx=16, pady=(4 if self.compact else 12, 0))
+            label(tile, title, 12, MUTED).pack(anchor="w", padx=16, pady=(0, 4 if self.compact else 12))
+
+        label(page, "Recent warnings", 15, bold=True).pack(anchor="w", pady=(0, 8))
+        frame, self.recent = self._table(page, (("time", "Time", 70), ("what", "Warning", 150), ("program", "Program", 220),
+                                                ("choice", "Your choice", 130)))
+        frame.pack(fill="both", expand=True)
+
+    def _page_connections(self, page):
+        label(page, "New connections since Guard started. Select one to block it.", 13, MUTED).pack(anchor="w", pady=(0, 10))
+        bar = ctk.CTkFrame(page, fg_color="transparent")
+        bar.pack(side="bottom", fill="x", pady=(12, 0))
+        button(bar, "Block selected...", self._block_selected, "danger").pack(side="left")
+        frame, self.table = self._table(page, (("status", "Status", 105), ("program", "Program", 135),
+                                               ("ip", "Address", 120), ("port", "Port", 45), ("country", "Country", 62),
+                                               ("time", "First seen", 70)))
+        frame.pack(fill="both", expand=True)
+
+    def _page_scan(self, page):
+        box = card(page)
+        box.pack(fill="x")
+        label(box, "Check a program or Android app before you open it", 16, bold=True).pack(anchor="w", padx=20, pady=(8 if self.compact else 18, 2))
+        label(box, "The file is uploaded to your MalFusion account, analysed and deleted there. The report stays in your "
+              "History on the website.", 13, MUTED, wraplength=500).pack(anchor="w", padx=20)
+        self.scan_button = button(box, "Choose file...", self._scan, "primary", width=150)
+        self.scan_button.pack(anchor="w", padx=20, pady=(6, 4) if self.compact else (14, 10))
+        self.scan_text = label(box, "APK, EXE, DLL or SYS, up to 100 MB.", 13, MUTED, wraplength=500)
+        self.scan_text.pack(anchor="w", padx=20)
+        self.scan_bar = ctk.CTkProgressBar(box, progress_color=ACCENT, fg_color="#1a2438", height=8)
+        self.scan_bar.set(0)
+        self.scan_bar.pack(fill="x", padx=20, pady=(4, 10) if self.compact else (8, 20))
+        label(page, "Scanned in this session (double-click opens the report)", 15, bold=True).pack(anchor="w", pady=(8, 4) if self.compact else (18, 8))
+        frame, self.scans = self._table(page, (("time", "Time", 70), ("file", "File", 270), ("verdict", "Verdict", 100),
+                                               ("risk", "Risk", 80)))
+        frame.pack(fill="both", expand=True)
+        self.scan_urls = {}
+        self.scans.bind("<Double-1>", lambda _e: self._open_report())
+
+    def _page_blocked(self, page):
+        label(page, "Addresses and programs that Guard blocked in Windows Firewall.", 13, MUTED).pack(anchor="w", pady=(0, 10))
+        bar = ctk.CTkFrame(page, fg_color="transparent")
+        bar.pack(side="bottom", fill="x", pady=(12, 0))
+        button(bar, "Unblock selected", self._unblock_selected).pack(side="left")
+        frame, self.blocked = self._table(page, (("item", "Blocked", 600),))
+        frame.pack(fill="both", expand=True)
+
+    def _page_settings(self, page):
+        scroll = ctk.CTkScrollableFrame(page, fg_color=BG, corner_radius=0, scrollbar_button_color=LINE)
+        scroll.pack(fill="both", expand=True)
+        box = card(scroll)
+        box.pack(fill="x")
+
+        def field(title, hint, value, width):
+            label(box, title, 14, bold=True).pack(anchor="w", padx=20, pady=(16, 0))
+            label(box, hint, 12, MUTED, wraplength=640).pack(anchor="w", padx=20)
+            entry = ctk.CTkEntry(box, width=width, height=36, fg_color=BG, border_color=LINE, text_color=TEXT, font=(FONT, 13))
+            entry.insert(0, value)
+            entry.pack(anchor="w", padx=20, pady=(6, 0))
+            return entry
+        self.home = field("My country", "Two letters, such as IN. Addresses registered elsewhere count as foreign.",
+                          self.store.data["home"], 80)
+        self.server = field("Website address", "Where your MalFusion account is. Changing it signs this PC out.",
+                            self.store.data["server"], 380)
+        self.strict = ctk.CTkSwitch(box, text="Ask about every foreign address (many questions)", font=(FONT, 13),
+                                    text_color=TEXT, progress_color=ACCENT, button_color="#ffffff", fg_color=LINE)
+        if self.store.data["strict"]:
+            self.strict.select()
+        self.strict.pack(anchor="w", padx=20, pady=(20, 6))
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=(14, 20))
+        button(row, "Save", self._save_settings, "primary", width=110).pack(side="left")
+        button(row, "Forget my Allow choices", self._clear_allowed).pack(side="left", padx=10)
+        self.saved = label(row, "", 13, GREEN)
+        self.saved.pack(side="left")
+
+    # ================================================================ settings
+    def _save_settings(self):
+        home = self.home.get().strip().upper()
+        if home and not (len(home) == 2 and home.isascii() and home.isalpha()):
+            messagebox.showerror("MalFusion Guard", "Use a two-letter country code, such as IN or US.")
+            return
+        try:
+            server = clean_server(self.server.get())
+        except CloudError as exc:
+            messagebox.showerror("MalFusion Guard", str(exc))
+            return
+        if self.cloud.signed_in and server != self.cloud.server:
+            if not messagebox.askyesno("MalFusion Guard", "Changing the website signs this PC out. Continue?"):
+                return
+            self._sign_out()
+        self.server.delete(0, "end")
+        self.server.insert(0, server)
+        self.store.data.update(home=home, strict=bool(self.strict.get()), server=server)
+        self.store.save()
+        self._look_again()
+        self.saved.configure(text="Saved")
+        self.root.after(2500, lambda: self.saved.configure(text=""))
+
+    def _look_again(self):
+        self.asked.clear()
+        self.table.delete(*self.table.get_children())
+        self.rows.clear()
+        self.counts.update(seen=0, foreign=0)
+        self.monitor.reset()
+        self.remote.reset()
+
+    def _clear_allowed(self):
+        self.store.data.update(allowed_ips=[], allowed_programs=[])
+        self.store.save()
+        self._look_again()
+
+    def _toggle_pause(self):
+        if self.paused.is_set():
+            self.paused.clear()
+            self.pause_button.configure(text="Pause")
+            self._set_status("Protection is on", "Watching this PC's connections.", GREEN)
+        else:
+            self.paused.set()
+            self.pause_button.configure(text="Resume")
+            self._set_status("Protection is paused", "Connections and remote-access programs are not being watched.", AMBER)
+
+    def _set_status(self, headline, detail, color):
+        self.headline.configure(text=headline)
+        self.status.configure(text=detail)
+        self.dot.configure(text_color=color)
+
+    # ================================================================ account
+    def _build_gate(self):
+        """The sign-in screen. It replaces the whole window until the website approved this PC."""
+        self.gate = ctk.CTkFrame(self.root, fg_color=BG, corner_radius=0)
+        gap = 4 if self.compact else 12
+        box = card(self.gate)
+        box.place(relx=0.5, rely=0.5, anchor="center")
+        label(box, "MalFusion Guard", 20 if self.compact else 24, ACCENT, True).pack(anchor="w", padx=30, pady=(gap * 2, 0))
+        self.login_hint = label(box, "", 13, MUTED, wraplength=400)
+        self.login_hint.pack(anchor="w", padx=30, pady=(0, gap))
+        self.login_code = ctk.CTkLabel(box, text="", text_color=ACCENT, fg_color=BG, corner_radius=10, width=400,
+                                       height=56 if self.compact else 90, font=("Consolas", 34, "bold"))
+        self.login_code.pack(padx=30, pady=gap)
+        self.login_open = button(box, "Sign in", self._sign_in, "primary")
+        self.login_open.pack(fill="x", padx=30, pady=gap)
+        self.login_cancel = button(box, "Cancel", self._cancel_login)
+        self.login_cancel.pack(fill="x", padx=30)
+        label(box, "Website address", 12, MUTED).pack(anchor="w", padx=30, pady=(gap, 0))
+        self.gate_server = ctk.CTkEntry(box, height=34, fg_color=BG, border_color=LINE, text_color=TEXT, font=(FONT, 13))
+        self.gate_server.insert(0, self.store.data["server"])
+        self.gate_server.pack(fill="x", padx=30, pady=(2, gap * 2 + 4))
+        self._reset_gate()
+
+    def _reset_gate(self, message="", color=MUTED):
+        self.login_hint.configure(text=message or "Sign in to your MalFusion account to use Guard. "
+                                  "Your PC is not being watched until you do.", text_color=color)
+        self.login_code.configure(text="\u2022\u2022\u2022\u2022-\u2022\u2022\u2022\u2022")
+        self.login_open.configure(text="Sign in", state="normal", command=self._sign_in)
+        self.login_cancel.configure(state="disabled")
+        self.gate_server.configure(state="normal")
+
+    def _show_account(self):
+        """Show the app or the sign-in screen, whichever matches the account right now."""
+        if self.cloud.signed_in:
+            self.account_text.configure(text=f"Signed in as {self.cloud.username}")
+            if not self.unlocked.is_set():
+                self.gate.grid_forget()
+                self.side.grid()
+                self.body.grid()
+                self.unlocked.set()
+                self._refresh_blocked()
+            return
+        if self.unlocked.is_set() or not self.gate.winfo_manager():
+            self.unlocked.clear()
+            self._lock()
+
+    def _lock(self):
+        self.waiting.clear()
+        self.outbox.clear()
+        if self.dialog is not None:
+            self.dialog.destroy()
+            self.dialog = None
+        # The next person to sign in must not see what the last one did.
+        for table in (self.recent, self.scans):
+            table.delete(*table.get_children())
+        self.scan_urls.clear()
+        self.counts["warnings"] = 0
+        self._look_again()
+        self.scan_text.configure(text="APK, EXE, DLL or SYS, up to 100 MB.", text_color=MUTED)
+        self.scan_bar.set(0)
+        self.side.grid_remove()
+        self.body.grid_remove()
+        self._reset_gate()
+        self.gate.grid(row=0, column=0, columnspan=2, sticky="nsew")
+
+    def _account_clicked(self):
+        if messagebox.askyesno("MalFusion Guard", "Sign this PC out? Guard stops watching until you sign in again. "
+                               "Reports already on the website stay there."):
+            self._sign_out()
+
+    def _sign_out(self):
+        self.outbox.clear()
+        self.account_text.configure(text="Signing out...")
+        self._run("signed_out", self.cloud.sign_out)
+
+    def _sign_in(self):
+        try:
+            server = clean_server(self.gate_server.get())
+        except CloudError as exc:
+            self._reset_gate(str(exc), RED)
+            return
+        self.store.data["server"] = server
+        self.store.save()
+        for entry in (self.gate_server, self.server):
+            entry.delete(0, "end")
+            entry.insert(0, server)
+        self.gate_server.configure(state="disabled")
+        self.login_id += 1
+        attempt = self.login_id
+        self.login_hint.configure(text=f"Contacting {server}...", text_color=MUTED)
+        self.login_open.configure(text="Open the website", state="disabled")
+        self.login_cancel.configure(state="normal")
+
+        def work():
+            try:
+                login = self.cloud.start(server)
+                self.results.put(("login_code", (attempt, login)))
+                deadline = time.monotonic() + login["expires_in"]
+                while time.monotonic() < deadline and attempt == self.login_id:
+                    time.sleep(login["interval"])
+                    if attempt == self.login_id and self.cloud.poll(login):
+                        self.results.put(("login_done", (attempt, "")))
+                        return
+                self.results.put(("login_done", (attempt, "The code has expired. Try again.")))
+            except CloudError as exc:
+                self.results.put(("login_done", (attempt, str(exc))))
+            except Exception as exc:
+                self.results.put(("login_done", (attempt, f"Sign-in failed ({type(exc).__name__}).")))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cancel_login(self):
+        self.login_id += 1  # the worker sees the change and stops
+        self._reset_gate()
+
+    def _got_login_code(self, value):
+        attempt, login = value
+        if attempt != self.login_id:
+            return
+        self.login_code.configure(text=login["user_code"])
+        self.login_hint.configure(text="Your browser is opening. Sign in there and approve only if it shows this same code.")
+        self.login_open.configure(state="normal", command=lambda: webbrowser.open(login["page"]))
+        webbrowser.open(login["page"])
+
+    def _got_login_done(self, value):
+        attempt, error = value
+        self._show_account()  # also right when the approval arrived just as Cancel was clicked
+        if attempt == self.login_id and error:
+            self._reset_gate(error, RED)
+
+    # ================================================================ scans
+    def _scan(self):
+        path = filedialog.askopenfilename(title="Choose a file to scan", filetypes=[
+            ("Programs and Android apps", " ".join("*" + t for t in SCAN_TYPES))])
+        if path:
+            self._start_scan(path)
+
+    def _start_scan(self, path):
+        if self.scanning:
+            return
+        self.scanning = True
+        self.scan_button.configure(state="disabled")
+        self.scan_bar.set(0)
+        self.scan_text.configure(text=f"Uploading {os.path.basename(path)}...", text_color=MUTED)
+
+        def work():
+            try:
+                result = self.cloud.scan_file(path, lambda f: self.results.put(("scan_progress", f)))
+                self.results.put(("scan_done", (result, "")))
+            except CloudError as exc:
+                self.results.put(("scan_done", (None, str(exc))))
+            except Exception as exc:
+                self.results.put(("scan_done", (None, f"The scan failed ({type(exc).__name__}).")))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_scan_done(self, result, error):
+        self.scanning = False
+        self.scan_button.configure(state="normal")
+        self._show_account()
+        if not self.cloud.signed_in:
+            return
+        if error:
+            self.scan_bar.set(0)
+            self.scan_text.configure(text=error, text_color=RED)
+            return
+        title, color = VERDICTS.get(result["verdict"], (result["verdict"], TEXT))
+        note = " A clean result does not prove the file is safe." if result["verdict"] == "BENIGN" else ""
+        self.scan_text.configure(text=f"{result['name']}: {title}, risk {result['risk']} of 100.{note}", text_color=color)
+        level = {"MALWARE": "danger", "SUSPICIOUS": "warning"}.get(result["verdict"], "ok")
+        row = self.scans.insert("", 0, tags=(level,), values=(time.strftime("%H:%M"), result["name"], title, result["risk"]))
+        self.scan_urls[row] = result["url"]
+
+    def _open_report(self):
+        for row in self.scans.selection():
+            webbrowser.open(self.scan_urls[row])
+
+    # ================================================================ worker threads
+    def _run(self, kind, function):
+        def work():
+            try:
+                value = function()
+            except Exception:
+                value = None
+            self.results.put((kind, value))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _watch(self):
+        self.blocklist.load()
+        next_refresh = 0.0
+        while True:
+            if time.monotonic() >= next_refresh:
+                ok = self.blocklist.refresh()
+                next_refresh = time.monotonic() + (6 * 3600 if ok else 600)
+            if self.unlocked.is_set() and not self.paused.is_set():
+                try:
+                    self.results.put(("events", self.remote.poll()))  # first: it is quick and more urgent
+                    self.results.put(("events", self.monitor.poll()))
+                except Exception as exc:  # keep watching, but say so
+                    self.results.put(("error", f"{type(exc).__name__}: {exc}"))
+            time.sleep(POLL_SECONDS)
+
+    def _send_alerts(self):
+        next_check = 0.0
+        while True:
+            time.sleep(1)
+            if not self.cloud.signed_in:
+                next_check = 0.0
+                continue
+            if time.monotonic() >= next_check:
+                next_check = time.monotonic() + CHECK_SECONDS
+                if not self.cloud.still_valid():
+                    self.results.put(("signed_out", "This PC was disconnected on the website. Sign in again."))
+                    continue
+            if not self.outbox:
+                continue
+            item = self.outbox[0]
+            try:
+                self.cloud.report(*item)
+            except CloudError as exc:
+                if exc.status == 401:
+                    self.results.put(("signed_out", "This PC was disconnected on the website. Sign in again."))
+                    continue
+                if exc.status in (0, 429) or exc.status >= 500:
+                    time.sleep(30)  # offline: keep it and try again
+                    continue
+            except Exception:
+                pass
+            try:
+                self.outbox.remove(item)
+            except ValueError:
+                pass  # cleared by signing out
+
+    def _refresh_blocked(self):
+        self._run("blocked", core.blocked_addresses)
+
+    def _drain(self):
+        try:
+            while True:
+                kind, value = self.results.get_nowait()
+                getattr(self, "_got_" + kind)(value)
+        except queue.Empty:
+            pass
+        if self.waiting and self.dialog is None:
+            self._ask(self.waiting.pop(0))
+        self.root.after(300, self._drain)
+
+    def _got_events(self, events):
+        if self.paused.is_set() or not self.unlocked.is_set():
+            return
+        for event in events:
+            self._add(event)
+        entries = len(self.blocklist.addresses) + len(self.blocklist.networks)
+        self._set_status("Protection is on", f"{entries:,} known malicious entries loaded." if entries else
+                         "The list of malicious servers could not be loaded; other checks still work.", GREEN)
+        for key in ("seen", "foreign", "warnings"):
+            self.tiles[key].configure(text=str(self.counts[key]))
+
+    def _got_error(self, text):
+        self._set_status("Could not read connections", f"{text}. Trying again.", RED)
+
+    def _got_blocked(self, items):
+        self.blocked.delete(*self.blocked.get_children())
+        for item in items or []:
+            self.blocked.insert("", "end", values=(item,))
+        self.tiles["blocked"].configure(text=str(len(items or [])))
+
+    def _got_changed(self, value):
+        target, block, ok, event = value
+        self._refresh_blocked()
+        if event is not None:
+            self._record(event, "blocked" if ok else "failed")
+        if not ok:
+            messagebox.showwarning("MalFusion Guard", f"{target} was NOT {'blocked' if block else 'unblocked'}. "
+                                   "Windows needs administrator approval for this change.")
+
+    def _got_closed(self, value):
+        event, block, closed, blocked = value
+        self._refresh_blocked()
+        problems = ([] if closed else ["is still running"]) + (["was NOT blocked"] if block and not blocked else [])
+        self._record(event, "failed" if problems else "closed_blocked" if block else "closed")
+        if problems:
+            messagebox.showwarning("MalFusion Guard", f"{event.tool} " + " and ".join(problems) + ". If someone is "
+                                   "controlling this PC, disconnect it from the internet now.")
+
+    def _got_signed_out(self, message):
+        self._show_account()
+        if message and not self.cloud.signed_in:
+            self._reset_gate(message, AMBER)
+
+    def _got_scan_progress(self, fraction):
+        self.scan_bar.set(fraction)
+        if fraction >= 1:
+            self.scan_text.configure(text="Analysing...")
+
+    def _got_scan_done(self, value):
+        self._on_scan_done(*value)
+
+    # ================================================================ events
+    def _add(self, event: core.Event):
+        row = self.table.insert("", 0, tags=(event.level,), values=(
+            "Remote access" if event.kind != "address" else LABELS[event.level],
+            f"{event.program} ({event.tool})" if event.kind == "remote" else event.program,
+            event.ip or "-", event.port or "-", event.country or "-", time.strftime("%H:%M:%S")))
+        self.rows[row] = event
+        if event.kind == "address":
+            self.counts["seen"] += 1
+            self.counts["foreign"] += event.foreign
+        if len(self.rows) > 1000:
+            oldest = self.table.get_children()[-1]
+            self.table.delete(oldest)
+            self.rows.pop(oldest, None)
+        if not event.ask:
+            return
+        if event.kind == "address":
+            if event.ip in self.asked:
+                return
+            self.asked.add(event.ip)
+            self.waiting.append(event)
+        else:
+            self.waiting.insert(0, event)  # RemoteWatch already reports each run only once
+        self.counts["warnings"] += 1
+        self._record(event, "shown")
+
+    def _record(self, event: core.Event, action: str):
+        """Show a warning and the choice made in the overview, and queue both for the website."""
+        names = {"shown": "Waiting for you", "allowed": "Allowed", "always": "Always allowed", "blocked": "Blocked",
+                 "closed": "Closed", "closed_blocked": "Closed and blocked", "failed": "Action failed"}
+        if not self.recent.exists(event.event_id):
+            what = {"remote": "Remote access", "rdp": "Remote Desktop"}.get(event.kind, LABELS[event.level])
+            self.recent.insert("", 0, iid=event.event_id, tags=(event.level,), values=(
+                time.strftime("%H:%M"), what, event.program, names[action]))
+            for old in self.recent.get_children()[100:]:
+                self.recent.delete(old)
+        else:
+            self.recent.set(event.event_id, "choice", names[action])
+        if self.cloud.signed_in:
+            self.outbox.append((event, action))
+
+    def _ask(self, event: core.Event):
+        """The question. Closing it or pressing Escape allows it this time and changes nothing."""
+        remote = event.kind != "address"
+        title = "Someone may see or control this screen" if remote else (
+            "Known malicious server" if event.level == "danger" else "Suspicious foreign connection")
+        headline = {"remote": f"{event.tool} is running",
+                    "rdp": f"Remote Desktop connection from {event.ip} ({event.country or 'local or unknown'})",
+                    }.get(event.kind, f"{event.program} is connected to {event.ip} ({event.country or 'unknown country'})")
+        advice = ("If a caller, message or website asked you to open this, close it: that is a common scam. "
+                  "Banks, Microsoft and the police never ask for it.") if remote else (
+            "Blocking stops every program on this PC from reaching this address. You can undo it under Blocked.")
+
+        win = self.dialog = ctk.CTkToplevel(self.root, fg_color=CARD)
+        win.title("MalFusion Guard warning")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        strip = ctk.CTkFrame(win, fg_color="#7f1d1d" if event.level == "danger" else "#78350f", corner_radius=0)
+        strip.pack(fill="x")
+        label(strip, "\u26a0  " + title, 17, "#ffffff", True).pack(anchor="w", padx=22, pady=14)
+        body = ctk.CTkFrame(win, fg_color="transparent")
+        body.pack(fill="both", padx=22, pady=18)
+        label(body, headline, 15, bold=True, wraplength=500).pack(anchor="w")
+        if event.path:
+            label(body, event.path, 12, MUTED, wraplength=500).pack(anchor="w")
+        reasons = card(body)
+        reasons.pack(fill="x", pady=12)
+        reasons.configure(fg_color=BG)
+        for i, reason in enumerate(event.reasons):
+            label(reasons, "\u2022  " + reason, 13, wraplength=470).pack(
+                anchor="w", padx=14, pady=(10 if i == 0 else 2, 10 if i == len(event.reasons) - 1 else 2))
+        label(body, advice, 13, MUTED, wraplength=500).pack(anchor="w", pady=(0, 14))
+
+        def close(action=None, record="allowed"):
+            self.dialog = None
+            win.destroy()
+            if record:
+                self._record(event, record)
+            if action:
+                action()
+
+        def always():
+            if event.kind == "address":
+                self.store.allow("allowed_ips", event.ip)
+            if event.kind == "remote" or event.level != "danger":
+                self.store.allow("allowed_programs", event.path.lower())
+
+        # (text, style, action, recorded choice); None is recorded once the result is known
+        if event.kind == "remote":
+            choices = [("Close it now", "danger", lambda: self._close(event, False), None),
+                       ("Allow this time", "secondary", None, "allowed")]
+            if event.path:  # without a path there is nothing exact to block or to remember
+                choices.insert(1, ("Close and block", "secondary", lambda: self._close(event, True), None))
+                choices.append(("Always allow", "secondary", always, "always"))
+        elif event.kind == "rdp":
+            choices = [("Open Remote Desktop settings", "danger", lambda: os.startfile("ms-settings:remotedesktop"), "shown"),
+                       ("I expected this", "secondary", None, "allowed")]
+        else:
+            choices = [("Block address", "danger", lambda: self._change(event.ip, True, event), None),
+                       ("Allow this time", "secondary", None, "allowed"),
+                       ("Always allow " + ("address" if event.level == "danger" else "program"), "secondary", always, "always")]
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.pack(fill="x")
+        for text, kind, action, record in choices:
+            button(row, text, lambda a=action, r=record: close(a, r), kind, width=10).pack(side="left", padx=(0, 8))
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda _e: close())
+        win.update_idletasks()
+        win.wm_geometry(f"+{max(0, win.winfo_screenwidth() - win.winfo_reqwidth() - 24)}"
+                        f"+{max(0, win.winfo_screenheight() - win.winfo_reqheight() - 100)}")
+
+    # ================================================================ actions
+    def _change(self, target: str, block: bool, event: core.Event | None = None):
+        def work():
+            try:
+                ok = core.change_block(target, block)
+            except Exception:
+                ok = False
+            self.results.put(("changed", (target, block, ok, event)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _close(self, event: core.Event, block: bool):
+        def work():
+            try:
+                closed, blocked = core.close_program(event.program, event.path, block)
+            except Exception:
+                closed, blocked = False, False
+            self.results.put(("closed", (event, block, closed, blocked)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _block_selected(self):
+        for row in self.table.selection():
+            event = self.rows[row]
+            if event.kind == "remote":
+                self.waiting.insert(0, event)
+            elif not core.is_public(event.ip):
+                messagebox.showinfo("MalFusion Guard", "This is an address on your own network; Guard cannot block it.")
+            elif messagebox.askyesno("Block address", f"Block {event.ip} (used by {event.program}) for every program on "
+                                     "this PC?", default="no"):
+                self._change(event.ip, True)
+
+    def _unblock_selected(self):
+        for row in self.blocked.selection():
+            self._change(str(self.blocked.item(row, "values")[0]), False)
+
+
+def main():
+    if sys.platform != "win32":
+        sys.exit("MalFusion Guard runs on Windows only.")
+    ctk.set_appearance_mode("dark")
+    root = ctk.CTk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

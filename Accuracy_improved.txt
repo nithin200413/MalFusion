@@ -2,14 +2,14 @@ Improved evaluation (leak-free):
 ========================================
 Rows: 4464 raw -> 658 after removing 3806 duplicate/conflicting rows.
 Features: 241 raw -> 150 after cleanup.
-Stratified split: 493 train / 165 test. Repeated 5x3 stratified CV, F1-tuned threshold 0.53.
+Stratified split: 493 train / 165 test. Repeated 5x3 stratified CV, F1-tuned threshold 0.50.
 
-LogisticRegression     accuracy  96.97%   precision 90.91%   recall 93.75%   F1 92.31%   cv 93.79±3.78
-RandomForest           accuracy  96.97%   precision 88.57%   recall 96.88%   F1 92.54%   cv 95.94±1.92
-ExtraTreeClassifier    accuracy  96.36%   precision 86.11%   recall 96.88%   F1 91.18%   cv 95.27±2.05
+RandomForest           accuracy  96.97%   precision 88.57%   recall 96.88%   F1 92.54%   cv 95.74±1.97
+ExtraTreeClassifier    accuracy  96.36%   precision 86.11%   recall 96.88%   F1 91.18%   cv 95.6±1.64
+LogisticRegression     accuracy  95.76%   precision 85.71%   recall 93.75%   F1 89.55%   cv 94.06±3.41
 SVM                    accuracy  95.76%   precision 83.78%   recall 96.88%   F1 89.86%   cv 94.73±1.93
-SoftVote(2, 1, 2)      accuracy  95.76%   precision 83.78%   recall 96.88%   F1 89.86%   cv 95.13±2.19
-GradientBoosting       accuracy  95.15%   precision 81.58%   recall 96.88%   F1 88.57%   cv 94.46±2.18
+SoftVote(2, 2, 1)      accuracy  95.76%   precision 83.78%   recall 96.88%   F1 89.86%   cv 94.86±2.5
+GradientBoosting       accuracy  95.15%   precision 81.58%   recall 96.88%   F1 88.57%   cv 93.65±1.5
 
 Previous numbers (duplicated rows across train/test, inflated):
 Logistic 94.17%, tree ensembles 97.42%.

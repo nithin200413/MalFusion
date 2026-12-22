@@ -1,0 +1,468 @@
+"""MalFusion Guard logic: which connections deserve a question, and how an address is blocked.
+
+No window code here, so everything can be tested. Privacy: country lookups are offline, and this
+module only downloads public block lists. When the user signs in, guard_cloud.py sends the warnings
+(not the other connections) to their MalFusion account.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import psutil
+
+if getattr(sys, "frozen", False):  # inside the .exe the files sit in PyInstaller's folder
+    GEO_TABLE = Path(sys._MEIPASS) / "geo" / "countries.bin.gz"
+else:
+    _SCANNER = Path(__file__).resolve().parent.parent / "malware_detection_platform" / "apps" / "scanner"
+    sys.path.insert(0, str(_SCANNER))
+    GEO_TABLE = _SCANNER / "geo" / "countries.bin.gz"
+import geoip  # noqa: E402
+import remote_tools  # noqa: E402
+
+DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "MalFusionGuard"
+RULE_PREFIX = "MalFusion Guard "
+PROGRAM_MARK = "program "  # rule names: "MalFusion Guard 1.2.3.4" or "MalFusion Guard program C:\\x.exe"
+RDP_PORT = 3389
+SYSTEM32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+BLOCKLISTS = (
+    "https://feodotracker.abuse.ch/downloads/ipblocklist.txt",
+    "https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt",
+)
+# Folders any program can write to without administrator rights: where malware usually runs from.
+USER_FOLDERS = re.compile(r"\\(temp|tmp|downloads|appdata|public|programdata|desktop)\\", re.I)
+
+
+def is_public(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return ip.is_global and not ip.is_multicast
+
+
+def normalise(address: str) -> str:
+    """'::ffff:1.2.3.4' -> '1.2.3.4'; also drops an IPv6 zone. Raises ValueError on anything else."""
+    ip = ipaddress.ip_address(address.split("%")[0])
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
+def windows_country() -> str:
+    """The country chosen in Windows' region settings, e.g. 'IN'."""
+    try:
+        buffer = ctypes.create_unicode_buffer(16)
+        ctypes.windll.kernel32.GetUserDefaultGeoName(buffer, 16)
+        return buffer.value.upper() if len(buffer.value) == 2 else ""
+    except (AttributeError, OSError):
+        return ""
+
+
+# ------------------------------------------------------------------ saved choices
+class Store:
+    def __init__(self, path: Path = DATA_DIR / "settings.json"):
+        self.path = path
+        self.data = {"home": "", "strict": False, "server": "http://127.0.0.1:8000",
+                     "allowed_ips": [], "allowed_programs": []}
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.data.update({k: v for k, v in saved.items() if k in self.data and type(v) is type(self.data[k])})
+        except (OSError, ValueError, AttributeError):
+            pass
+        self.data["home"] = self.data["home"] or windows_country()
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.path.with_suffix(".tmp")
+        temp.write_text(json.dumps(self.data, indent=1), encoding="utf-8")
+        temp.replace(self.path)
+
+    def allow(self, key: str, value: str):
+        if value and value not in self.data[key]:
+            self.data[key].append(value)
+            self.save()
+
+
+# ------------------------------------------------------------------ facts about a connection
+class Signatures:
+    """Authenticode status per program, cached until the file changes. PowerShell does the checking."""
+
+    def __init__(self):
+        self._cache = {}
+
+    def signed(self, path: str) -> bool | None:
+        """True = valid signature, False = none or broken, None = could not be checked."""
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        key = (path.lower(), stat.st_mtime_ns, stat.st_size)
+        if key not in self._cache:
+            self._cache[key] = self._check(path)
+        return self._cache[key]
+
+    @staticmethod
+    def _check(path: str) -> bool | None:
+        # The path travels in an environment variable, so a hostile file name cannot inject commands.
+        env = {**os.environ, "GUARD_FILE": path}
+        env.pop("PSModulePath", None)  # a PowerShell 7 parent would otherwise break module loading
+        try:
+            out = subprocess.run(
+                [str(SYSTEM32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"), "-NoProfile", "-NonInteractive",
+                 "-Command", "(Get-AuthenticodeSignature -LiteralPath $env:GUARD_FILE).Status"],
+                env=env, capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return None if out in ("", "UnknownError") else out == "Valid"
+
+
+class BlockList:
+    """Known-bad addresses from public lists, refreshed daily and kept on disk for offline use."""
+
+    def __init__(self, path: Path = DATA_DIR / "blocklist.txt"):
+        self.path, self.addresses, self.networks = path, set(), []
+
+    def parse(self, text: str):
+        addresses, networks = set(), []
+        for line in text.splitlines():
+            token = line.split("#")[0].strip()
+            try:
+                net = ipaddress.ip_network(token)
+            except ValueError:
+                continue
+            if not net.is_global or net.prefixlen < 8:
+                continue  # a damaged list must not flag the local network or half the internet
+            if net.num_addresses == 1:
+                addresses.add(str(net.network_address))
+            else:
+                networks.append(net)
+        self.addresses, self.networks = addresses, networks
+
+    def load(self):
+        try:
+            self.parse(self.path.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+
+    def refresh(self, max_age=86400) -> bool:
+        try:
+            if time.time() - self.path.stat().st_mtime < max_age:
+                return True
+        except OSError:
+            pass
+        parts = []
+        for url in BLOCKLISTS:
+            try:
+                request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    parts.append(response.read(8 * 1024 * 1024).decode("utf-8", "replace"))
+            except OSError:
+                continue
+        if not parts:
+            return False
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text("\n".join(parts), encoding="utf-8")
+        self.load()
+        return True
+
+    def __contains__(self, address: str) -> bool:
+        if address in self.addresses:
+            return True
+        ip = ipaddress.ip_address(address)
+        return any(ip in net for net in self.networks if net.version == ip.version)
+
+
+# ------------------------------------------------------------------ decision
+@dataclass
+class Event:
+    ip: str
+    port: int
+    program: str
+    path: str
+    pid: int
+    country: str = ""
+    foreign: bool = False
+    level: str = "ok"  # ok | notice | warning | danger
+    reasons: list[str] = field(default_factory=list)
+    kind: str = "address"  # address | remote (a remote-access program) | rdp (incoming Remote Desktop)
+    tool: str = ""
+    event_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+
+    @property
+    def ask(self) -> bool:
+        return self.level in ("warning", "danger")
+
+
+def judge(event: Event, home: str, strict: bool, listed: bool, signed: bool | None) -> Event:
+    """Fill in country, level and reasons.
+
+    danger  = the address is on a public list of malicious servers
+    warning = foreign address AND (program without a valid signature, or strict mode)
+    notice  = foreign address used by a signed program: listed in the window, no question
+    """
+    event.country = geoip.country(event.ip, GEO_TABLE)
+    event.foreign = bool(home and event.country and event.country != home)
+    if event.foreign:
+        event.level = "notice"
+        event.reasons.append(f"The address is registered in {event.country}, outside your country ({home}).")
+        if signed is False:
+            event.level = "warning"
+            event.reasons.append("The program has no valid digital signature.")
+            if USER_FOLDERS.search(event.path):
+                event.reasons.append("It runs from a folder any program can write to, where malware often hides.")
+        elif strict:
+            event.level = "warning"
+            event.reasons.append("You asked to be warned about every foreign address.")
+    if listed:
+        event.level = "danger"
+        event.reasons.insert(0, "The address is on a public list of malicious servers.")
+    return event
+
+
+class Monitor:
+    """poll() returns an Event for every program/address pair not seen before in this session."""
+
+    def __init__(self, store: Store, blocklist: BlockList, signatures: Signatures):
+        self.store, self.blocklist, self.signatures = store, blocklist, signatures
+        self.seen: set[tuple[str, str]] = set()
+        self.lock = threading.Lock()
+
+    def reset(self):
+        with self.lock:
+            self.seen.clear()
+
+    def poll(self) -> list[Event]:
+        events = []
+        for conn in psutil.net_connections("inet"):
+            if not conn.raddr or not conn.pid:
+                continue
+            try:
+                ip = normalise(conn.raddr.ip)
+            except ValueError:
+                continue
+            if not is_public(ip):
+                continue
+            try:
+                process = psutil.Process(conn.pid)
+                name = process.name()
+            except psutil.Error:
+                continue
+            try:
+                path = process.exe()
+            except (psutil.Error, OSError):
+                path = ""
+            key = ((path or name).lower(), ip)
+            with self.lock:
+                if key in self.seen:
+                    continue
+                self.seen.add(key)
+            event = Event(ip, conn.raddr.port, name, path, conn.pid)
+            listed = ip in self.blocklist
+            judge(event, self.store.data["home"], self.store.data["strict"], listed,
+                  self.signatures.signed(path) if path else None)
+            if ip in self.store.data["allowed_ips"] or (
+                    path.lower() in self.store.data["allowed_programs"] and not listed):
+                event.level = "ok"
+                event.reasons.append("You allowed this.")
+            events.append(event)
+        return events
+
+
+# ------------------------------------------------------------------ remote-access programs
+def file_version_strings(path: str) -> list[str]:
+    """Names in the file's version information: these survive renaming the file."""
+    try:
+        api = ctypes.windll.version
+        size = api.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return []
+        buffer = ctypes.create_string_buffer(size)
+        return remote_tools.version_strings(buffer.raw) if api.GetFileVersionInfoW(path, 0, size, buffer) else []
+    except (AttributeError, OSError):
+        return []
+
+
+class RemoteWatch:
+    """poll() returns an Event when a remote-access program starts, or someone connects by Remote Desktop.
+
+    A program is reported once per run: after it exits, starting it again is reported again."""
+
+    def __init__(self, store: Store):
+        self.store = store
+        self.products: dict[str, tuple[str, bool]] = {}  # path -> (product or '', renamed)
+        self.active: set[str] = set()
+        self.lock = threading.Lock()
+
+    def reset(self):
+        with self.lock:
+            self.active.clear()
+
+    def identify(self, name: str, path: str) -> tuple[str, bool]:
+        key = (path or name).lower()
+        if key not in self.products:
+            by_name = remote_tools.match(name)
+            by_version = remote_tools.match(*file_version_strings(path)) if path else ""
+            self.products[key] = (by_version or by_name, bool(by_version and not by_name))
+        return self.products[key]
+
+    def poll(self) -> list[Event]:
+        running, connections = {}, psutil.net_connections("inet")
+        for process in psutil.process_iter(["pid", "name", "exe"]):
+            name, path = process.info["name"] or "", process.info["exe"] or ""
+            tool, renamed = self.identify(name, path)
+            if tool:
+                running.setdefault((path or name).lower(), (tool, renamed, name, path, []))[4].append(process.pid)
+        events, current = [], set()
+        for key, (tool, renamed, name, path, pids) in running.items():
+            current.add(key)
+            if key in self.active:
+                continue
+            event = Event("", 0, name, path, pids[0], level="warning", kind="remote", tool=tool)
+            event.reasons.append(f"{tool} can let another person see and control this screen.")
+            if any(c.pid in pids and c.raddr and is_public(c.raddr.ip.split("%")[0]) for c in connections):
+                event.reasons.append("It is connected to the internet now. That does not prove someone is watching.")
+            if renamed:
+                event.level = "danger"
+                event.reasons.append(f"The file is really {tool} but was renamed to {name}, which can be a disguise.")
+            if path and path.lower() in self.store.data["allowed_programs"]:
+                event.level = "ok"
+            events.append(event)
+        for conn in connections:
+            if conn.laddr and conn.laddr.port == RDP_PORT and conn.raddr and conn.status == psutil.CONN_ESTABLISHED:
+                try:
+                    ip = normalise(conn.raddr.ip)
+                except ValueError:
+                    continue
+                key = "rdp:" + ip
+                if key not in self.active and key not in current:
+                    events.append(Event(ip, conn.raddr.port, "Windows Remote Desktop", "", conn.pid or 0,
+                                        geoip.country(ip, GEO_TABLE), level="danger", kind="rdp", tool="Remote Desktop",
+                                        reasons=["Another computer is connected to this PC through Remote Desktop."]))
+                current.add(key)
+        with self.lock:
+            self.active = current
+        return events
+
+
+def matching_pids(name: str, path: str) -> list[int]:
+    """Looked up again at the moment of closing, so a reused process number is never hit."""
+    return [p.pid for p in psutil.process_iter(["name", "exe"])
+            if (((p.info["exe"] or "").lower() == path.lower()) if path else p.info["name"] == name)]
+
+
+def check_program_path(path: str) -> str:
+    """Only an existing absolute file path that cannot change the meaning of the admin command."""
+    if not os.path.isabs(path) or re.search(r'["%^!\r\n]', path) or not os.path.isfile(path):
+        raise ValueError("this program path cannot be blocked safely")
+    return path
+
+
+def close_program(name: str, path: str, block: bool = False, wait: float = 20.0) -> tuple[bool, bool]:
+    """Close every copy of the program and optionally cut its internet access. Returns (closed, blocked)."""
+    if block:
+        path = check_program_path(path)
+    pids = matching_pids(name, path)
+    for pid in pids:
+        try:
+            psutil.Process(pid).kill()
+        except psutil.Error:
+            pass  # belongs to Windows or another user: handled with the administrator prompt below
+    time.sleep(0.5)
+    left = matching_pids(name, path)
+    commands = []
+    if block and not rule_exists(PROGRAM_MARK + path):
+        commands += [f'{SYSTEM32 / "netsh.exe"} advfirewall firewall add rule name="{RULE_PREFIX}{PROGRAM_MARK}{path}" '
+                     f'dir={d} action=block program="{path}"' for d in ("out", "in")]
+    if left:
+        commands.append(f'{SYSTEM32 / "taskkill.exe"} /F ' + " ".join(f"/PID {int(pid)}" for pid in left))
+    if commands and run_as_admin("/d /c " + " & ".join(commands)):
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            if not (set(left) & set(matching_pids(name, path))) and (not block or rule_exists(PROGRAM_MARK + path)):
+                break
+            time.sleep(0.5)
+    # A service may restart itself; then the program is honestly reported as still running.
+    return not matching_pids(name, path), block and rule_exists(PROGRAM_MARK + path)
+
+
+# ------------------------------------------------------------------ Windows Firewall
+def rule_name(ip: str) -> str:
+    return RULE_PREFIX + normalise(ip)
+
+
+def block_command(ip: str) -> str:
+    """Arguments for cmd.exe: block the address in both directions, for every program."""
+    ip = normalise(ip)  # raises on anything that is not a plain address, so nothing can be injected
+    if not is_public(ip):
+        raise ValueError("only public internet addresses can be blocked")
+    netsh = str(SYSTEM32 / "netsh.exe")
+    rules = [f'{netsh} advfirewall firewall add rule name="{rule_name(ip)}" dir={d} action=block remoteip={ip}'
+             for d in ("out", "in")]
+    return "/d /c " + " & ".join(rules)
+
+
+def unblock_command(target: str) -> str:
+    """`target` is an address, or "program <path>" as listed in the Blocked tab."""
+    if target.startswith(PROGRAM_MARK):
+        if re.search(r'["%^!\r\n]', target):
+            raise ValueError("unexpected characters in the rule name")
+        name = RULE_PREFIX + target
+    else:
+        name = rule_name(target)
+    return f'/d /c {SYSTEM32 / "netsh.exe"} advfirewall firewall delete rule name="{name}"'
+
+
+def run_as_admin(arguments: str) -> bool:
+    """Windows shows its own administrator prompt. False when the user declines it."""
+    return ctypes.windll.shell32.ShellExecuteW(None, "runas", str(SYSTEM32 / "cmd.exe"), arguments, None, 0) > 32
+
+
+def is_blocked(target: str) -> bool:
+    return rule_exists(target if target.startswith(PROGRAM_MARK) else normalise(target))
+
+
+def rule_exists(suffix: str) -> bool:
+    result = subprocess.run([str(SYSTEM32 / "netsh.exe"), "advfirewall", "firewall", "show", "rule",
+                             f"name={RULE_PREFIX}{suffix}"], capture_output=True, timeout=30, creationflags=NO_WINDOW)
+    return result.returncode == 0
+
+
+def blocked_addresses() -> list[str]:
+    """Read back from Windows Firewall itself, so the list is right even after outside changes."""
+    script = ("Get-NetFirewallRule -DisplayName ($env:GUARD_PREFIX + '*') -ErrorAction SilentlyContinue | "
+              "ForEach-Object { $_.DisplayName }")
+    env = {**os.environ, "GUARD_PREFIX": RULE_PREFIX}
+    env.pop("PSModulePath", None)
+    try:
+        out = subprocess.run([str(SYSTEM32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"), "-NoProfile",
+                              "-NonInteractive", "-Command", script], env=env, capture_output=True, text=True,
+                             timeout=60, creationflags=NO_WINDOW).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({line.strip()[len(RULE_PREFIX):] for line in out.splitlines() if line.startswith(RULE_PREFIX)})
+
+
+def change_block(ip: str, block: bool, wait: float = 20.0) -> bool:
+    """Block or unblock, then confirm with the firewall. True only when the change really happened."""
+    if is_blocked(ip) == block:
+        return True
+    if not run_as_admin(block_command(ip) if block else unblock_command(ip)):
+        return False
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if is_blocked(ip) == block:
+            return True
+        time.sleep(0.5)
+    return False

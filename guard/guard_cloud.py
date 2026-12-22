@@ -1,0 +1,178 @@
+"""Connection to the MalFusion website: code sign-in, file scans and alert reports.
+
+The password never enters this program. The website hands out a token for this PC, which is stored
+encrypted for the current Windows user (DPAPI) and is only ever sent to the site it came from.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import socket
+import urllib.error
+import urllib.request
+from ctypes import wintypes
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+from guard_core import DATA_DIR, Event
+
+SCAN_TYPES = (".apk", ".exe", ".dll", ".sys", ".scr", ".ocx", ".cpl", ".drv")
+
+
+class CloudError(Exception):
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
+
+
+class _Blob(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi(function: str, data: bytes) -> bytes:
+    source, result = _Blob(len(data), ctypes.create_string_buffer(data, len(data))), _Blob()
+    if not getattr(ctypes.windll.crypt32, function)(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise OSError("Windows could not protect the sign-in data")
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(result.data)
+
+
+def clean_server(text: str) -> str:
+    """'https://host' for a usable site address. Plain http is accepted only for this PC itself."""
+    text = text.strip()
+    if "://" not in text:
+        text = ("http://" if text.split(":")[0].split("/")[0] in ("localhost", "127.0.0.1") else "https://") + text
+    parts = urlsplit(text)
+    try:
+        port = parts.port
+    except ValueError:
+        raise CloudError("That web address is not valid.") from None
+    if not parts.hostname or parts.username or parts.scheme not in ("http", "https"):
+        raise CloudError("That web address is not valid.")
+    if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1"):
+        raise CloudError("The web address must start with https://")
+    return f"{parts.scheme}://{parts.hostname}" + (f":{port}" if port else "")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # a redirect must never carry the token to another site
+
+
+class Cloud:
+    def __init__(self, path: Path = DATA_DIR / "account.bin"):
+        self.path = path
+        self.server = self.username = self.token = ""
+        self._opener = urllib.request.build_opener(_NoRedirect)
+        try:
+            saved = json.loads(_dpapi("CryptUnprotectData", path.read_bytes()))
+            self.server, self.username, self.token = saved["server"], saved["username"], saved["token"]
+        except (OSError, ValueError, KeyError, AttributeError):
+            pass
+
+    @property
+    def signed_in(self) -> bool:
+        return bool(self.token)
+
+    def _call(self, path: str, body=None, server: str = "", timeout: float = 30) -> tuple[int, dict]:
+        raw = isinstance(body, bytes)
+        headers = {"Content-Type": "application/octet-stream" if raw else "application/json",
+                   "User-Agent": "MalFusionGuard"}
+        token = "" if server else self.token
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request((server or self.server) + path, method="POST", headers=headers,
+                                         data=body if raw else json.dumps(body or {}).encode())
+        try:
+            with self._opener.open(request, timeout=timeout) as response:
+                status, text = response.status, response.read(1024 * 1024)
+        except urllib.error.HTTPError as exc:
+            status, text = exc.code, exc.read(1024 * 1024)
+        except OSError:
+            raise CloudError("Could not reach the website. Check the address and your connection.") from None
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if status >= 400 or not isinstance(data, dict):
+            if status == 401 and token and token == self.token:
+                self.forget()
+            message = data.get("error") if isinstance(data, dict) else None
+            raise CloudError(str(message or f"The website did not answer as expected ({status})."), status)
+        return status, data
+
+    # -------------------------------------------------------------- sign-in
+    def start(self, server: str) -> dict:
+        server = clean_server(server)
+        _, data = self._call("/api/v1/device/start", {"name": socket.gethostname()}, server=server)
+        # The page address is built here, so a wrong server cannot make Guard open some other site.
+        return {"server": server, "device_code": data["device_code"], "user_code": data["user_code"],
+                "page": f"{server}/device?code={quote(data['user_code'])}",
+                "interval": min(max(int(data.get("interval", 3)), 1), 30),
+                "expires_in": min(int(data.get("expires_in", 600)), 1800)}
+
+    def poll(self, login: dict) -> bool:
+        """True once the code was approved. Raises CloudError when it was refused or has expired."""
+        status, data = self._call("/api/v1/device/token", {"device_code": login["device_code"]}, server=login["server"])
+        if status != 200:
+            return False
+        self.server, self.username, self.token = login["server"], str(data["username"]), str(data["token"])
+        blob = json.dumps({"server": self.server, "username": self.username, "token": self.token}).encode()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_bytes(_dpapi("CryptProtectData", blob))
+        return True
+
+    def forget(self):
+        self.username = self.token = ""
+        self.path.unlink(missing_ok=True)
+
+    def sign_out(self):
+        try:
+            self._call("/api/v1/device/signout", timeout=8)
+        except CloudError:
+            pass  # still sign out here; the PC can also be removed on the website
+        self.forget()
+
+    def still_valid(self) -> bool:
+        """False only when the website says this PC is signed out; being offline does not lock the app."""
+        try:
+            self._call("/api/v1/device/check", timeout=10)
+        except CloudError as exc:
+            return exc.status != 401
+        return True
+
+    # -------------------------------------------------------------- results
+    def scan_file(self, path: str, progress=lambda fraction: None) -> dict:
+        """Upload a file, wait for the verdict. The website deletes the file after the analysis."""
+        if not path.lower().endswith(SCAN_TYPES):
+            raise CloudError("Choose an .apk, .exe, .dll or .sys file.")
+        base = "/api/v1/device/upload/"
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as handle:
+                _, info = self._call(base + "init", {"file_name": os.path.basename(path), "size": size})
+                upload = quote(str(info["upload_id"]), safe="")
+                try:
+                    for index in range(info["chunk_count"]):
+                        self._call(f"{base}{upload}/chunk/{index}", handle.read(info["chunk_bytes"]), timeout=120)
+                        progress((index + 1) / info["chunk_count"])
+                except (CloudError, OSError):
+                    try:
+                        self._call(f"{base}{upload}/cancel")
+                    except CloudError:
+                        pass
+                    raise
+        except OSError as exc:
+            raise CloudError(f"The file could not be read ({exc.strerror or 'error'}).") from None
+        _, done = self._call(f"{base}{upload}/finish", timeout=300)
+        return {"name": os.path.basename(path), "verdict": done["classification"], "risk": done["risk_score"],
+                "url": f"{self.server}/scan/result/{quote(str(done['scan_id']), safe='')}"}
+
+    def report(self, event: Event, action: str):
+        self._call("/api/v1/device/alerts", {
+            "event_id": event.event_id, "kind": event.kind, "level": event.level, "action": action,
+            "program": event.program, "tool": event.tool, "ip": event.ip, "country": event.country})

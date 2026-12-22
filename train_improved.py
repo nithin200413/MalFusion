@@ -30,6 +30,7 @@ Outputs (old pickles are backed up first):
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import shutil
 from pathlib import Path
@@ -58,7 +59,8 @@ from model_utils import MalwareModel
 ROOT = Path(__file__).resolve().parent
 DATASET = ROOT / "model" / "TUANDROMD.csv"
 SEED = 42
-N_JOBS = 1
+N_JOBS = 1  # per-estimator; kept at 1 so the CV loops below can parallelise instead
+CV_JOBS = max(1, (os.cpu_count() or 2) - 2)
 
 
 # --------------------------------------------------------------------- data
@@ -131,7 +133,7 @@ def tune(name, estimator, params, X, y, n_iter=18):
     search = RandomizedSearchCV(
         estimator, params, n_iter=n_iter, scoring="f1",
         cv=StratifiedKFold(n_splits=4, shuffle=True, random_state=SEED),
-        random_state=SEED, n_jobs=N_JOBS, refit=True,
+        random_state=SEED, n_jobs=CV_JOBS, refit=True,
     )
     search.fit(X, y)
     return name, search.best_estimator_, search.best_score_, search.best_params_
@@ -248,7 +250,7 @@ def main():
     screened = {}
     for label, est in ensembles.items():
         est.fit(X_train, y_train)
-        scores = cross_val_score(est, X_train, y_train, cv=screen_cv, scoring="accuracy", n_jobs=N_JOBS)
+        scores = cross_val_score(est, X_train, y_train, cv=screen_cv, scoring="accuracy", n_jobs=CV_JOBS)
         holdout = accuracy_score(y_test, est.predict(X_test))
         screened[label] = (float(scores.mean()), float(scores.std()), float(holdout))
     ensemble_name, ensemble_stats = max(screened.items(), key=lambda kv: (kv[1][0], kv[1][2]))
@@ -262,7 +264,7 @@ def main():
     report_models = {**by_name, ensemble_name: ensemble_est}
     cv_report = {}
     for name, est in report_models.items():
-        scores = cross_val_score(est, X_train, y_train, cv=cv, scoring="accuracy", n_jobs=N_JOBS)
+        scores = cross_val_score(est, X_train, y_train, cv=cv, scoring="accuracy", n_jobs=CV_JOBS)
         cv_report[name] = {"cv_accuracy_mean": round(float(scores.mean()) * 100, 2),
                            "cv_accuracy_std": round(float(scores.std()) * 100, 2)}
 
@@ -281,7 +283,7 @@ def main():
     best_name = max(results, key=lambda b: (b.get("cv_accuracy_mean", 0) + b["accuracy"], b["accuracy"]))["model"]
     best_est = report_models[best_name]
     oof = cross_val_predict(best_est, X_train, y_train, cv=StratifiedKFold(5, shuffle=True, random_state=SEED),
-                             method="predict_proba", n_jobs=N_JOBS)[:, 1]
+                             method="predict_proba", n_jobs=CV_JOBS)[:, 1]
     thresholds = np.linspace(0.2, 0.8, 61)
     f1s = [f1_score(y_train, oof >= t) for t in thresholds]
     threshold = float(thresholds[int(np.argmax(f1s))])
