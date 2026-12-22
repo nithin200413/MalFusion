@@ -109,9 +109,10 @@ class Cloud:
     def start(self, server: str) -> dict:
         server = clean_server(server)
         _, data = self._call("/api/v1/device/start", {"name": socket.gethostname()}, server=server)
-        # The page address is built here, so a wrong server cannot make Guard open some other site.
+        # The page address is built here, so a wrong server cannot make Guard open some other site. It does not
+        # contain the code: typing it proves that the person at the website can see this PC.
         return {"server": server, "device_code": data["device_code"], "user_code": data["user_code"],
-                "page": f"{server}/device?code={quote(data['user_code'])}",
+                "page": f"{server}/device",
                 "interval": min(max(int(data.get("interval", 3)), 1), 30),
                 "expires_in": min(int(data.get("expires_in", 600)), 1800)}
 

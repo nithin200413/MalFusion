@@ -23,10 +23,10 @@ outside the Windows folder) with their signer, and marks those worth checking. G
 ## Sign in with a code
 
 1. In Guard choose **Sign in**. It shows a code and opens the website.
-2. Sign in there, check that the code is the same, and approve it. Your password is never typed into Guard.
+2. Sign in there if asked, type the code, check the PC name and click **Allow**. Your password is never typed into Guard.
 3. Files you scan with Guard appear in **History** on the website, and its warnings in **PC alerts**.
 
-Set the website's address on the sign-in screen (default `http://127.0.0.1:8000`, a local test site). Disconnect a PC on the
+Set the website's address under **Website** on the sign-in screen (default `http://127.0.0.1:8000`, a local test site). Disconnect a PC on the
 website under Settings > Connected PCs. Guard needs a signed-in
 account: before that it shows only the sign-in screen and does **not** watch the PC. Once signed in it also works offline. It
 checks every 5 minutes whether the PC was disconnected on the website, and locks if so. Firewall blocks stay after signing out.

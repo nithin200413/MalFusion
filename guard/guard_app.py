@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import queue
 import subprocess
@@ -10,9 +11,11 @@ import threading
 import time
 import webbrowser
 from collections import deque
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
+from PIL import Image
 
 import guard_core as core
 import guard_watch as watch
@@ -30,6 +33,7 @@ COLORS = {"danger": RED, "warning": AMBER, "notice": BLUE, "ok": GREEN}
 LABELS = {"danger": "Known malicious", "warning": "Suspicious", "notice": "Foreign", "ok": "OK"}
 VERDICTS = {"MALWARE": ("Malware", RED), "SUSPICIOUS": ("Suspicious", AMBER), "BENIGN": ("Clean", GREEN)}
 FONT = "Segoe UI"
+FILES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # logo.ico and logo.png, also inside the .exe
 
 
 def label(parent, text="", size=13, color=TEXT, bold=False, **kw):
@@ -44,6 +48,11 @@ def button(parent, text, command, kind="secondary", **kw):
                                border_color=LINE)}[kind]
     return ctk.CTkButton(parent, text=text, command=command, height=36, corner_radius=8, font=(FONT, 13, "bold"),
                          **{**style, **kw})
+
+
+def logo(parent, size):
+    picture = ctk.CTkImage(Image.open(FILES / "logo.png"), size=(size, size))
+    return ctk.CTkLabel(parent, text="", image=picture)
 
 
 def card(parent, **kw):
@@ -89,6 +98,7 @@ class App:
     # ================================================================ layout
     def _build(self):
         self.root.title("MalFusion Guard")
+        self.root.wm_iconbitmap(str(FILES / "logo.ico"))  # wm_: tells customtkinter to keep it
         # Fit and centre on the screen: with 150% display scaling a fixed size would run off the bottom.
         scale = ctk.ScalingTracker.get_window_scaling(self.root)
         screen_w, screen_h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -107,7 +117,10 @@ class App:
         side.grid_propagate(False)
         side.grid_rowconfigure(9, weight=1)
         side.grid_columnconfigure(0, weight=1)
-        label(side, "MalFusion", 20, ACCENT, True).grid(row=0, column=0, sticky="w", padx=20, pady=(8 if self.compact else 22, 0))
+        brand = ctk.CTkFrame(side, fg_color="transparent")
+        brand.grid(row=0, column=0, sticky="w", padx=20, pady=(8 if self.compact else 22, 0))
+        logo(brand, 30).pack(side="left", padx=(0, 9))
+        label(brand, "MalFusion", 20, ACCENT, True).pack(side="left")
         label(side, "Guard for Windows", 12, MUTED).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 4 if self.compact else 18))
         self.nav = {}
         for i, (key, title) in enumerate(self.PAGES):
@@ -358,29 +371,71 @@ class App:
         gap = 4 if self.compact else 12
         box = card(self.gate)
         box.place(relx=0.5, rely=0.5, anchor="center")
-        label(box, "MalFusion Guard", 20 if self.compact else 24, ACCENT, True).pack(anchor="w", padx=30, pady=(gap * 2, 0))
-        self.login_hint = label(box, "", 13, MUTED, wraplength=400)
-        self.login_hint.pack(anchor="w", padx=30, pady=(0, gap))
-        self.login_code = ctk.CTkLabel(box, text="", text_color=ACCENT, fg_color=BG, corner_radius=10, width=400,
-                                       height=56 if self.compact else 90, font=("Consolas", 34, "bold"))
-        self.login_code.pack(padx=30, pady=gap)
+        top = ctk.CTkFrame(box, fg_color="transparent")
+        top.pack(padx=30, pady=(gap * 2, 0))
+        beside = "left" if self.compact else "top"  # a low window has no room for the logo above the title
+        logo(top, 36 if self.compact else 64).pack(side=beside, padx=(0, 10) if self.compact else 0)
+        label(top, "Sign in to start protecting this PC", 20, bold=True).pack(side=beside, pady=(gap, 0) if not self.compact else 0)
+        self.login_hint = ctk.CTkLabel(box, text="", text_color=MUTED, font=(FONT, 13), wraplength=400)
+        self.login_hint.pack(padx=30, pady=(2, gap))
+        # Shown only while a code is waiting to be typed on the website.
+        self.pair = ctk.CTkFrame(box, fg_color=BG, corner_radius=10)
+        ctk.CTkLabel(self.pair, text="Type this code in the browser window that just opened:", text_color=MUTED,
+                     font=(FONT, 13), width=400).pack(padx=10, pady=(gap, 0))
+        self.login_code = ctk.CTkLabel(self.pair, text="", text_color=ACCENT, font=("Consolas", 34, "bold"))
+        self.login_code.pack(pady=2 if self.compact else 8)
+        ctk.CTkLabel(self.pair, text="Waiting for you to click Allow\u2026", text_color=MUTED,
+                     font=(FONT, 12)).pack(pady=(0, gap))
         self.login_open = button(box, "Sign in", self._sign_in, "primary")
         self.login_open.pack(fill="x", padx=30, pady=gap)
         self.login_cancel = button(box, "Cancel", self._cancel_login)
-        self.login_cancel.pack(fill="x", padx=30)
-        label(box, "Website address", 12, MUTED).pack(anchor="w", padx=30, pady=(gap, 0))
-        self.gate_server = ctk.CTkEntry(box, height=34, fg_color=BG, border_color=LINE, text_color=TEXT, font=(FONT, 13))
+        self.site_toggle = ctk.CTkButton(box, text="", command=self._toggle_site, height=26, anchor="w", font=(FONT, 12),
+                                         fg_color="transparent", hover_color="#1a2438", text_color=MUTED)
+        self.site_toggle.pack(fill="x", padx=24, pady=(0, gap))
+        self.site_box = ctk.CTkFrame(box, fg_color="transparent")
+        self.gate_server = ctk.CTkEntry(self.site_box, height=34, fg_color=BG, border_color=LINE, text_color=TEXT, font=(FONT, 13))
         self.gate_server.insert(0, self.store.data["server"])
-        self.gate_server.pack(fill="x", padx=30, pady=(2, gap * 2 + 4))
+        self.gate_server.pack(side="left", fill="x", expand=True)
+        self.gate_save = button(self.site_box, "Save", self._save_site, width=70)
+        self.gate_save.pack(side="left", padx=(8, 0))
+        self.site_open = True
+        self._toggle_site()
         self._reset_gate()
+
+    def _toggle_site(self):
+        self.site_open = not self.site_open
+        self.site_toggle.configure(text=("\u25be" if self.site_open else "\u25b8") + "  Website")
+        if self.site_open:
+            self.site_box.pack(fill="x", padx=30, pady=(0, 8 if self.compact else 20))
+        else:
+            self.site_box.pack_forget()
+
+    def _save_site(self) -> str:
+        """Check and remember the website address. Returns "" (and shows why) when it is not usable."""
+        try:
+            server = clean_server(self.gate_server.get())
+        except CloudError as exc:
+            self._reset_gate(str(exc), RED)
+            if not self.site_open:
+                self._toggle_site()
+            return ""
+        self.store.data["server"] = server
+        self.store.save()
+        for entry in (self.gate_server, self.server):
+            entry.delete(0, "end")
+            entry.insert(0, server)
+        self._reset_gate(f"Guard will sign in at {server}")
+        return server
 
     def _reset_gate(self, message="", color=MUTED):
         self.login_hint.configure(text=message or "Sign in to your MalFusion account to use Guard. "
                                   "Your PC is not being watched until you do.", text_color=color)
-        self.login_code.configure(text="\u2022\u2022\u2022\u2022-\u2022\u2022\u2022\u2022")
+        self.pair.pack_forget()
+        self.login_code.configure(text="")
         self.login_open.configure(text="Sign in", state="normal", command=self._sign_in)
-        self.login_cancel.configure(state="disabled")
+        self.login_cancel.pack_forget()
         self.gate_server.configure(state="normal")
+        self.gate_save.configure(state="normal")
 
     def _show_account(self):
         """Show the app or the sign-in screen, whichever matches the account right now."""
@@ -429,22 +484,16 @@ class App:
         self._run("signed_out", self.cloud.sign_out)
 
     def _sign_in(self):
-        try:
-            server = clean_server(self.gate_server.get())
-        except CloudError as exc:
-            self._reset_gate(str(exc), RED)
+        server = self._save_site()
+        if not server:
             return
-        self.store.data["server"] = server
-        self.store.save()
-        for entry in (self.gate_server, self.server):
-            entry.delete(0, "end")
-            entry.insert(0, server)
         self.gate_server.configure(state="disabled")
+        self.gate_save.configure(state="disabled")
         self.login_id += 1
         attempt = self.login_id
         self.login_hint.configure(text=f"Contacting {server}...", text_color=MUTED)
-        self.login_open.configure(text="Open the website", state="disabled")
-        self.login_cancel.configure(state="normal")
+        self.login_open.configure(state="disabled")
+        self.login_cancel.pack(fill="x", padx=30, pady=(0, 6), after=self.login_open)
 
         def work():
             try:
@@ -456,7 +505,7 @@ class App:
                     if attempt == self.login_id and self.cloud.poll(login):
                         self.results.put(("login_done", (attempt, "")))
                         return
-                self.results.put(("login_done", (attempt, "The code has expired. Try again.")))
+                self.results.put(("login_done", (attempt, "The sign-in code expired. Try again.")))
             except CloudError as exc:
                 self.results.put(("login_done", (attempt, str(exc))))
             except Exception as exc:
@@ -472,8 +521,9 @@ class App:
         if attempt != self.login_id:
             return
         self.login_code.configure(text=login["user_code"])
-        self.login_hint.configure(text="Your browser is opening. Sign in there and approve only if it shows this same code.")
-        self.login_open.configure(state="normal", command=lambda: webbrowser.open(login["page"]))
+        self.login_hint.configure(text="Sign in to your MalFusion account in the browser if it asks you to.")
+        self.pair.pack(padx=30, pady=4, before=self.login_open)
+        self.login_open.configure(text="Open the browser again", state="normal", command=lambda: webbrowser.open(login["page"]))
         webbrowser.open(login["page"])
 
     def _got_login_done(self, value):
@@ -848,6 +898,8 @@ class App:
 
         win = self.dialog = ctk.CTkToplevel(self.root, fg_color=CARD)
         win.title("MalFusion Guard warning")
+        # customtkinter sets its own icon after 200 ms, so ours has to come after that.
+        win.after(300, lambda: win.winfo_exists() and win.wm_iconbitmap(str(FILES / "logo.ico")))
         win.resizable(False, False)
         win.attributes("-topmost", True)
         strip = ctk.CTkFrame(win, fg_color="#7f1d1d" if event.level == "danger" else "#78350f", corner_radius=0)
@@ -960,6 +1012,8 @@ class App:
 def main():
     if sys.platform != "win32":
         sys.exit("MalFusion Guard runs on Windows only.")
+    # Gives Guard its own taskbar button and icon, also when it is started with python.exe.
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MalFusion.Guard")
     ctk.set_appearance_mode("dark")
     root = ctk.CTk()
     App(root)
