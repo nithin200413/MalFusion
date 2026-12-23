@@ -587,7 +587,7 @@ class App:
         if self.paused.is_set():
             self.paused.clear()
             self.pause_button.configure(text="Pause")
-            self._set_status("Protection is on", "Watching this PC's connections.", GREEN)
+            self._set_status("Protection is on", "", GREEN)
         else:
             self.paused.set()
             self.pause_button.configure(text="Resume")
@@ -596,6 +596,10 @@ class App:
     def _set_status(self, headline, detail, color):
         self.headline.configure(text=headline)
         self.status.configure(text=detail)
+        if detail:
+            self.status.pack(anchor="w")
+        else:
+            self.status.pack_forget()  # the headline then stands in the middle of the card
         self.dot.configure(text_color=color)
 
     # ================================================================ account
@@ -1032,8 +1036,7 @@ class App:
             return
         for event in events:
             self._add(event)
-        entries = len(self.blocklist.addresses) + len(self.blocklist.networks)
-        self._set_status("Protection is on", f"{entries:,} known malicious entries loaded." if entries else
+        self._set_status("Protection is on", "" if self.blocklist.addresses or self.blocklist.networks else
                          "The list of malicious servers could not be loaded; other checks still work.", GREEN)
         for key in ("seen", "foreign", "warnings"):
             self.tiles[key].configure(text=str(self.counts[key]))
