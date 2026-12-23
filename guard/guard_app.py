@@ -486,7 +486,8 @@ class App:
 
     def _link_passes(self, host: str) -> bool:
         """True: no question. Guard does not act while paused or signed out, and remembers sites that are always allowed."""
-        return self.paused.is_set() or not self.unlocked.is_set() or host in self.store.data["allowed_sites"]
+        return self.paused.is_set() or not self.unlocked.is_set() \
+            or asking.site(host) in {asking.site(name) for name in self.store.data["allowed_sites"]}
 
     def _set_asking(self, on: bool) -> bool:
         try:
@@ -535,10 +536,13 @@ class App:
 
     def _got_safe_link(self, value):
         host, link = value or ("", "")
-        webbrowser.open(core.SITE + "/safe-view" + (f"#{quote(link, safe='')}" if link else ""))
-        if not link:
-            messagebox.showinfo("View safely", f"The request to {host or 'the site'} was stopped, but Guard could not find the link in your "
-                                "browser. Copy the link and paste it on the page that just opened.")
+        if link:
+            webbrowser.open(core.SITE + "/safe-view#" + quote(link, safe=""))
+        elif messagebox.askyesno("View safely", f"The request to {host or 'the site'} was stopped.\n\nThere is no link to it in your browser's address "
+                                 "bar, so it was probably a part of an open page, such as a picture, and there is nothing to view. "
+                                 "Close that page if you do not trust it.\n\nDid you click a link yourself? Yes opens a page where you can paste it.",
+                                 default="no"):
+            webbrowser.open(core.SITE + "/safe-view")
 
     def _change_links(self):
         block = not links.blocked()

@@ -19,7 +19,7 @@ from pathlib import Path
 
 from guard_core import DATA_DIR, NO_WINDOW, SYSTEM32
 
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 NAME = "MalFusion Guard"
 FOLDER = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Programs" / NAME
 PROGRAM = FOLDER / "MalFusionGuard.exe"

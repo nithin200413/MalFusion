@@ -364,6 +364,17 @@ class WatchTests(unittest.TestCase):
         for other in ({"signed": False}, {"listed": True}, {"strict": False}):
             self.assertFalse(only_foreign(**other), other)
 
+    def test_one_answer_for_the_whole_site(self):
+        self.assertEqual([asking.site(h) for h in ("cdn.grabify.org", "GRABIFY.org.", "a.b.bit.ly", "notgrabify.org", "grabify.org.evil.com")],
+                         ["grabify.org", "grabify.org", "bit.ly", "", ""])
+        for answer in (True, False):
+            asked = []
+            a = asking.LinkAsker(lambda q: (asked.append(q.host), a.decide(q, answer)))
+            self.assertEqual([a._allowed(h, "") for h in ("grabify.org", "cdn.grabify.org", "www.grabify.org")], [answer] * 3)
+            self.assertEqual(asked, ["grabify.org"])
+            a._allowed("iplogger.org", "")
+            self.assertEqual(asked, ["grabify.org", "iplogger.org"])  # another site is another question
+
     # ---------------------------------------------------------------- one-click sign-in
     def test_browser_brings_the_answer(self):
         login = cloud.BrowserLogin("https://example.com")

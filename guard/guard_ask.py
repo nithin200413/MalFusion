@@ -28,11 +28,17 @@ WAIT_SECONDS = 180
 ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
 
 
+def site(host: str) -> str:
+    """The listed name that `host` belongs to: cdn.grabify.org -> grabify.org. '' when it is not listed."""
+    parts = host.lower().rstrip(".").split(".")
+    names = (".".join(parts[i:]) for i in reversed(range(len(parts))))
+    return next((name for name in names if name in known["loggers"] or name in known["shorteners"]), "")
+
+
 def listed(host: str) -> str:
     """'logger', 'shortener' or ''"""
-    parts = host.lower().rstrip(".").split(".")
-    names = {".".join(parts[i:]) for i in range(len(parts))}
-    return "logger" if names & known["loggers"] else "shortener" if names & known["shorteners"] else ""
+    name = site(host)
+    return "logger" if name in known["loggers"] else "shortener" if name else ""
 
 
 def pac(port: int) -> str:
@@ -94,7 +100,7 @@ class ProxySetting:
 # ------------------------------------------------------------------ the question and the connection
 class Question:
     def __init__(self, host: str, url: str):
-        self.host, self.url, self.kind = host, url, listed(host)  # url is "" for HTTPS: only the site is visible
+        self.host, self.site, self.url, self.kind = host, site(host), url, listed(host)  # url is "" for HTTPS: only the site is visible
         self.allowed: bool | None = None
         self.done = threading.Event()
 
@@ -153,21 +159,22 @@ class LinkAsker:
                 if not (late and allowed):
                     return
             question.allowed = allowed
-            self.until[question.host] = (time.monotonic() + (GRANT_SECONDS if allowed else BLOCK_SECONDS), allowed)
-            self.open.pop(question.host, None)
+            self.until[question.site] = (time.monotonic() + (GRANT_SECONDS if allowed else BLOCK_SECONDS), allowed)
+            self.open.pop(question.site, None)
             question.done.set()
 
     def _allowed(self, host: str, url: str) -> bool:
         if self.passes(host):
             return True
+        name = site(host)  # one answer for the whole site: a page also loads parts from cdn.<site>
         with self.lock:
-            until, answer = self.until.get(host, (0, False))
+            until, answer = self.until.get(name, (0, False))
             if time.monotonic() < until:
                 return answer
-            question = self.open.get(host)
+            question = self.open.get(name)
             new = question is None
             if new:
-                question = self.open[host] = Question(host, url)
+                question = self.open[name] = Question(host, url)
         if new:
             self.ask(question)
         if not question.done.wait(WAIT_SECONDS):
