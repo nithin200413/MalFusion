@@ -26,7 +26,7 @@ import guard_install as setup
 import guard_links as links
 import guard_update as update
 import guard_watch as watch
-from guard_cloud import SCAN_TYPES, BrowserLogin, Cloud, CloudError, clean_server
+from guard_cloud import SCAN_TYPES, BrowserLogin, Cloud, CloudError
 
 POLL_SECONDS = 2
 MAX_SCAN_BYTES = 100 * 1024 * 1024
@@ -74,7 +74,8 @@ class App:
     def __init__(self, root: ctk.CTk, hidden: bool = False):
         self.root = root
         links.load_names()
-        self.tray, self.told_tray, self.update_ready, self.look_now = None, False, False, threading.Event()
+        self.tray, self.told_tray, self.look_now = None, False, threading.Event()
+        self.looking, self.asking_restart, self.update_ready, self.postponed = False, False, "", ""  # the last two: a version
         self.store, self.blocklist, self.cloud = core.Store(), core.BlockList(), Cloud()
         self.signatures = core.Signatures()
         self.monitor = core.Monitor(self.store, self.blocklist, self.signatures)
@@ -139,7 +140,7 @@ class App:
             self._toggle_pause()
             self.tray.update_menu()
         elif what == "update":
-            self.look_now.set()
+            self._look_for_updates()
         elif what == "quit":
             self.quit()
 
@@ -165,51 +166,110 @@ class App:
         self.root.destroy()
 
     # ================================================================ news: link sites and new versions
+    def _look_for_updates(self):
+        """The button in Settings and the entry in the tray menu."""
+        if self.update_ready:
+            self._offer_restart()
+        elif not self.looking:
+            self.looking = True
+            self._got_update_step("Looking for updates...")
+            self.look_now.set()
+
     def _news(self):
         refused = set()  # versions that did not download or start: not tried again until Guard restarts
         while True:
             asked = self.look_now.is_set()
             self.look_now.clear()
             try:
-                info = self.cloud.info(update.SITE)
-                if links.add_names(info):
-                    self.results.put(("new_names", None))
-                new = update.offered(info)
-                if not new:
-                    if asked:
-                        self.results.put(("notice", f"You have the newest version ({setup.VERSION})." if info else
-                                          "The website could not be reached. Try again later."))
-                elif not setup.is_installed_copy() or not self.store.data["auto_update"] and not asked:
-                    self.results.put(("notice", f"Version {new['version']} is available. " + (
-                        "Choose Look for updates to install it." if setup.is_installed_copy() else "Download it from the website.")))
-                elif new["version"] not in refused or asked:
-                    if update.prepare(new):
-                        self.update_ready = True
-                        self.results.put(("update", new["version"]))
-                    else:
-                        refused.add(new["version"])
-                        if asked:
-                            self.results.put(("notice", "The update could not be downloaded or did not start, so nothing was changed."))
+                self._look_once(asked, refused)
             except Exception:
-                pass  # tried again next time
+                if asked:
+                    self.results.put(("notice", "Something went wrong while looking for updates. Try again later."))
             self.look_now.wait(NEWS_SECONDS)
+
+    def _look_once(self, asked: bool, refused: set):
+        info = self.cloud.info(update.SITE)
+        if links.add_names(info):
+            self.results.put(("new_names", None))
+        new = update.offered(info)
+        if not new:
+            if asked:
+                self.results.put(("notice", f"You already have the latest version ({setup.VERSION})." if info else
+                                  "The website could not be reached. Try again later."))
+            return
+        version = new["version"]
+        if not setup.is_installed_copy() or not self.store.data["auto_update"] and not asked:
+            self.results.put(("notice", f"Version {version} is available. " + (
+                "Choose Look for updates to install it." if setup.is_installed_copy() else "Download it from the website.")))
+            return
+        if version in refused and not asked:
+            return
+        shown = -1
+
+        def progress(percent):
+            nonlocal shown
+            if percent > shown:
+                shown = percent
+                self.results.put(("update_step", f"Version {version} found. Downloading... {percent}%" if percent < 100 else
+                                  f"Version {version} downloaded. Checking it..."))
+        self.results.put(("update_step", f"Version {version} found."))
+        if update.prepare(new, progress):
+            self.results.put(("update", version))
+        else:
+            refused.add(version)
+            self.results.put(("notice" if asked else "update_step",
+                              f"Version {version} could not be downloaded or did not start, so nothing was changed."))
 
     def _got_new_names(self, _value):
         self.asker.refresh()
         self._show_links()
 
-    def _got_notice(self, text):
+    def _got_update_step(self, text):
         self.version_text.configure(text=text)
-        self._notify(text)
+        self.update_button.configure(text="Restart to update" if self.update_ready else "Look for updates",
+                                     state="disabled" if self.looking else "normal")
+
+    def _got_notice(self, text):
+        self.looking = False
+        self._got_update_step(text)
+        if self.root.state() == "withdrawn" or not text.startswith("You already"):
+            self._notify(text)
 
     def _got_update(self, version):
-        """Install when nothing is waiting for an answer or running."""
+        """The new version is downloaded and checked. Ask before restarting; in the tray, with automatic updates, just do it."""
+        asked, self.looking, self.update_ready = self.looking, False, version
+        self._got_update_step(f"Version {version} is ready. Restart Guard to update.")
+        if not asked and version == self.postponed and self.root.state() != "withdrawn":
+            return  # the user chose Later; the button stays
+        self._when_quiet(lambda: self._restart() if self.root.state() == "withdrawn" and not asked else self._offer_restart())
+
+    def _when_quiet(self, action):
+        """Not while a question is open, a file is scanned or a sign-in code is shown."""
         if self.dialog is not None or self.waiting or self.questions or self.scanning \
                 or (not self.unlocked.is_set() and self.login_code.cget("text")):
-            self.root.after(5000, lambda: self._got_update(version))
+            self.root.after(5000, lambda: self._when_quiet(action))
+        else:
+            action()
+
+    def _offer_restart(self):
+        if not self.update_ready or self.asking_restart:
             return
+        self.asking_restart = True
+        self._got_tray("show")
+        yes = messagebox.askyesno("Update MalFusion Guard", f"Version {self.update_ready} is ready to install.\n\nRestart Guard now to update? It "
+                                  "takes a few seconds. Your settings and your sign-in stay as they are.\n\nNo: update later with Restart to "
+                                  "update under Settings.")
+        self.asking_restart = False
+        if yes:
+            self._when_quiet(self._restart)
+        else:
+            self.postponed = self.update_ready
+
+    def _restart(self):
         if self.update_ready:
-            self.update_ready = False
+            version, self.update_ready = self.update_ready, ""
+            self.version_text.configure(text=f"Installing version {version}...")
+            self.update_button.configure(state="disabled")
             self._notify(f"Installing version {version}. Guard restarts by itself.")
             update.start(hidden=self.root.state() == "withdrawn")  # the new program asks this one to quit
 
@@ -257,9 +317,9 @@ class App:
                                           hover_color="#1a2438", font=(FONT, 14), command=lambda k=key: self._show(k))
             self.nav[key].grid(row=i + 2, column=0, sticky="ew", padx=12, pady=1 if self.compact else 2)
         account = ctk.CTkFrame(side, fg_color="transparent")
-        account.grid(row=10, column=0, sticky="ew", padx=16, pady=8 if self.compact else 18)
+        account.grid(row=10, column=0, sticky="ew", padx=12, pady=8 if self.compact else 18)
         self.account_text = label(account, "", 12, MUTED, wraplength=170)
-        self.account_text.pack(anchor="w", pady=(0, 4 if self.compact else 8))
+        self.account_text.pack(anchor="w", padx=8, pady=(0, 4 if self.compact else 8))
         self.account_button = button(account, "Sign out", self._account_clicked)
         self.account_button.pack(fill="x")
 
@@ -282,6 +342,7 @@ class App:
                         rowheight=int(32 * scale), font=(FONT, -int(13 * scale)))  # negative = pixels
         style.configure("Guard.Treeview.Heading", background="#141d30", foreground=MUTED, borderwidth=0, relief="flat",
                         padding=8, font=(FONT, -int(12 * scale), "bold"))
+        style.configure("Guard.Treeview.Cell", padding=(5, 0))  # as the headings
         style.map("Guard.Treeview", background=[("selected", "#1e3a5f")], foreground=[("selected", "#ffffff")])
         style.map("Guard.Treeview.Heading", background=[("active", "#1a2438")])
         style.layout("Guard.Treeview", [("Guard.Treeview.treearea", {"sticky": "nswe"})])
@@ -302,6 +363,15 @@ class App:
         table.pack(fill="both", expand=True, padx=(8, 0), pady=8)
         return frame, table
 
+    @staticmethod
+    def _row_of_buttons(row, items):
+        """Buttons of equal width over the whole row, 8 apart. items: (text, style, command)"""
+        last = len(items) - 1
+        for i, (text, kind, command) in enumerate(items):
+            row.grid_columnconfigure(i, weight=1, uniform="button")
+            gap = 8 / len(items)
+            button(row, text, command, kind, width=10).grid(row=0, column=i, sticky="ew", padx=(round(i * gap), round((last - i) * gap)))
+
     def _show(self, key):
         self.pages[key].tkraise()
         for name, item in self.nav.items():
@@ -313,8 +383,8 @@ class App:
     def _page_overview(self, page):
         top = card(page)
         top.pack(fill="x")
-        self.dot = label(top, "\u25cf", 30, GREEN)
-        self.dot.pack(side="left", padx=(20, 12), pady=4 if self.compact else 18)
+        self.dot = ctk.CTkFrame(top, width=14, height=14, corner_radius=7, fg_color=GREEN)  # a drawn dot sits exactly in the middle
+        self.dot.pack(side="left", padx=(20, 14), pady=12 if self.compact else 26)
         texts = ctk.CTkFrame(top, fg_color="transparent")
         texts.pack(side="left", fill="x", expand=True, pady=6 if self.compact else 16)
         self.headline = label(texts, "Starting...", 18, bold=True)
@@ -322,7 +392,7 @@ class App:
         self.status = label(texts, "Reading the list of malicious servers.", 13, MUTED, wraplength=440)
         self.status.pack(anchor="w")
         self.pause_button = button(top, "Pause", self._toggle_pause, width=96)
-        self.pause_button.pack(side="right", padx=20)
+        self.pause_button.pack(side="right", padx=20, pady=10)
 
         row = ctk.CTkFrame(page, fg_color="transparent")
         row.pack(fill="x", pady=8 if self.compact else 16)
@@ -331,10 +401,10 @@ class App:
                                           ("warnings", "Warnings"), ("blocked", "Blocked"))):
             row.grid_columnconfigure(i, weight=1, uniform="tile")
             tile = card(row)
-            tile.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0))
+            tile.grid(row=0, column=i, sticky="ew", padx=((0, 6), (2, 4), (4, 2), (6, 0))[i])  # equal widths, 8 apart
             self.tiles[key] = label(tile, "0", 20 if self.compact else 28, bold=True)
-            self.tiles[key].pack(anchor="w", padx=16, pady=(4 if self.compact else 12, 0))
-            label(tile, title, 12, MUTED).pack(anchor="w", padx=16, pady=(0, 4 if self.compact else 12))
+            self.tiles[key].pack(anchor="w", padx=20, pady=(4 if self.compact else 12, 0))
+            label(tile, title, 12, MUTED).pack(anchor="w", padx=20, pady=(0, 4 if self.compact else 12))
 
         label(page, "Recent warnings", 15, bold=True).pack(anchor="w", pady=(0, 8))
         frame, self.recent = self._table(page, (("time", "Time", 70), ("what", "Warning", 150), ("program", "Program", 220),
@@ -345,7 +415,7 @@ class App:
         label(page, "New connections since Guard started. Select one to block it.", 13, MUTED).pack(anchor="w", pady=(0, 10))
         bar = ctk.CTkFrame(page, fg_color="transparent")
         bar.pack(side="bottom", fill="x", pady=(12, 0))
-        button(bar, "Block selected...", self._block_selected, "danger").pack(side="left")
+        button(bar, "Block selected...", self._block_selected, "danger", width=170).pack(side="left")
         frame, self.table = self._table(page, (("status", "Status", 105), ("program", "Program", 135),
                                                ("ip", "Address", 120), ("port", "Port", 45), ("country", "Country", 62),
                                                ("time", "First seen", 70)))
@@ -357,8 +427,8 @@ class App:
         label(box, "Check a program or Android app before you open it", 16, bold=True).pack(anchor="w", padx=20, pady=(8 if self.compact else 18, 2))
         label(box, "The file is uploaded to your MalFusion account, analysed and deleted there. The report stays in your "
               "History on the website.", 13, MUTED, wraplength=500).pack(anchor="w", padx=20)
-        self.scan_button = button(box, "Choose file...", self._scan, "primary", width=150)
-        self.scan_button.pack(anchor="w", padx=20, pady=(6, 4) if self.compact else (14, 10))
+        self.scan_button = button(box, "Choose file...", self._scan, "primary", width=170)
+        self.scan_button.pack(anchor="w", padx=20, pady=(10, 4) if self.compact else (14, 10))
         self.scan_text = label(box, "APK, EXE, DLL or SYS, up to 100 MB.", 13, MUTED, wraplength=500)
         self.scan_text.pack(anchor="w", padx=20)
         self.scan_bar = ctk.CTkProgressBar(box, progress_color=ACCENT, fg_color="#1a2438", height=8)
@@ -376,10 +446,9 @@ class App:
         self.startup_text.pack(anchor="w", pady=(0, 10))
         bar = ctk.CTkFrame(page, fg_color="transparent")
         bar.pack(side="bottom", fill="x", pady=(12, 0))
-        for text, command in (("Scan file", self._scan_startup), ("Show in folder", self._show_startup),
-                              ("Windows startup settings", lambda: os.startfile("ms-settings:startupapps")),
-                              ("Refresh", self._load_startup)):
-            button(bar, text, command, width=10).pack(side="left", padx=(0, 8))
+        self._row_of_buttons(bar, [("Scan file", "secondary", self._scan_startup), ("Show in folder", "secondary", self._show_startup),
+                                   ("Startup settings", "secondary", lambda: os.startfile("ms-settings:startupapps")),
+                                   ("Refresh", "secondary", self._load_startup)])
         self.startup_detail = label(page, "Select an entry to see why it is marked.", 12, MUTED, wraplength=560)
         self.startup_detail.pack(side="bottom", anchor="w", pady=(8, 0))
         frame, self.startup = self._table(page, (("status", "Status", 90), ("name", "Name", 190), ("publisher", "Signed by", 160),
@@ -391,18 +460,18 @@ class App:
         box = card(page)
         box.pack(fill="x", pady=(0, 12))
         self.links_button = button(box, "Block", self._change_links, width=100)
-        self.links_button.pack(side="right", padx=(0, 16), pady=12)
-        label(box, "Tracking links (Grabify, IPLogger)", 14, bold=True).pack(anchor="w", padx=16, pady=(10, 0))
+        self.links_button.pack(side="right", padx=20, pady=12)
+        label(box, "Tracking links (Grabify, IPLogger)", 14, bold=True).pack(anchor="w", padx=20, pady=(12, 0))
         self.links_text = label(box, "", 12, MUTED, wraplength=400)
-        self.links_text.pack(anchor="w", padx=16)
+        self.links_text.pack(anchor="w", padx=20)
         self.ask_switch = ctk.CTkSwitch(box, text="Ask me before one is opened, also for short links", font=(FONT, 13), text_color=TEXT,
                                         progress_color=ACCENT, button_color="#ffffff", fg_color=LINE, command=self._toggle_asking)
-        self.ask_switch.pack(anchor="w", padx=16, pady=(8, 12))
+        self.ask_switch.pack(anchor="w", padx=20, pady=(8, 14))
         self._show_links()
         label(page, "Addresses and programs that Guard blocked in Windows Firewall.", 13, MUTED).pack(anchor="w", pady=(0, 10))
         bar = ctk.CTkFrame(page, fg_color="transparent")
         bar.pack(side="bottom", fill="x", pady=(12, 0))
-        button(bar, "Unblock selected", self._unblock_selected).pack(side="left")
+        button(bar, "Unblock selected", self._unblock_selected, width=170).pack(side="left")
         frame, self.blocked = self._table(page, (("item", "Blocked", 600),))
         frame.pack(fill="both", expand=True)
 
@@ -468,7 +537,7 @@ class App:
 
     def _got_safe_link(self, value):
         host, link = value or ("", "")
-        webbrowser.open(self.store.data["server"] + "/safe-view" + (f"#{quote(link, safe='')}" if link else ""))
+        webbrowser.open(core.SITE + "/safe-view" + (f"#{quote(link, safe='')}" if link else ""))
         if not link:
             messagebox.showinfo("View safely", f"The request to {host or 'the site'} was stopped, but Guard could not find the link in your "
                                 "browser. Copy the link and paste it on the page that just opened.")
@@ -491,82 +560,49 @@ class App:
         box = card(scroll)
         box.pack(fill="x")
 
-        def field(title, hint, value, width):
-            label(box, title, 14, bold=True).pack(anchor="w", padx=20, pady=(16, 0))
-            label(box, hint, 12, MUTED, wraplength=640).pack(anchor="w", padx=20)
-            entry = ctk.CTkEntry(box, width=width, height=36, fg_color=BG, border_color=LINE, text_color=TEXT, font=(FONT, 13))
-            entry.insert(0, value)
-            entry.pack(anchor="w", padx=20, pady=(6, 0))
-            return entry
-        self.home = field("My country", "Two letters, such as IN. Addresses registered elsewhere count as foreign.",
-                          self.store.data["home"], 80)
-        self.server = field("Website address", "Where your MalFusion account is. Changing it signs this PC out.",
-                            self.store.data["server"], 380)
-        self.strict = ctk.CTkSwitch(box, text="Ask about every foreign address (many questions)", font=(FONT, 13),
-                                    text_color=TEXT, progress_color=ACCENT, button_color="#ffffff", fg_color=LINE)
-        if self.store.data["strict"]:
-            self.strict.select()
-        self.strict.pack(anchor="w", padx=20, pady=(20, 6))
-
-        def switch(key, title, hint):
+        def switch(on, title, hint, command):
+            """Saved at once, so that a restart cannot lose it."""
             item = ctk.CTkSwitch(box, text=title, font=(FONT, 13), text_color=TEXT, progress_color=ACCENT,
-                                 button_color="#ffffff", fg_color=LINE)
-            if self.store.data[key]:
+                                 button_color="#ffffff", fg_color=LINE, command=command)
+            if on:
                 item.select()
             item.pack(anchor="w", padx=20, pady=(14, 0))
-            label(box, hint, 12, MUTED, wraplength=440).pack(anchor="w", padx=(66, 20))
+            if hint:
+                label(box, hint, 12, MUTED, wraplength=440).pack(anchor="w", padx=(62, 20))
             return item
-        self.auto_scan = switch("downloads", "Scan new programs and apps in my Downloads folder",
+
+        def saved_switch(key, title, hint=""):
+            return switch(self.store.data[key], title, hint, lambda: self._switched(key))
+        self.strict = saved_switch("strict", "Ask about every foreign address (many questions)")
+        self.auto_scan = saved_switch("downloads", "Scan new programs and apps in my Downloads folder",
                                 "Each new APK, EXE, DLL or SYS file is uploaded to your MalFusion account, analysed and deleted "
                                 "there. Leave this off if you download private programs.")
-        self.banking = switch("banking", "Warn if a bank page is open during remote access",
+        self.banking = saved_switch("banking", "Warn if a bank page is open during remote access",
                               "While a remote-access program is connected, Guard reads the titles of your browser windows to "
                               "notice bank pages. Titles stay on this PC and are not saved.")
-        self.auto_update = switch("auto_update", "Update Guard automatically",
+        self.auto_update = saved_switch("auto_update", "Update Guard automatically",
                                   "New versions come from MalFusion's own website and are checked before they are installed.")
-        self.startup_switch = ctk.CTkSwitch(box, text="Start Guard with Windows", font=(FONT, 13), text_color=TEXT,
-                                            progress_color=ACCENT, button_color="#ffffff", fg_color=LINE)
-        if setup.starts_with_windows():
-            self.startup_switch.select()
-        self.startup_switch.pack(anchor="w", padx=20, pady=(14, 0))
+        self.startup_switch = switch(setup.starts_with_windows(), "Start Guard with Windows", "", self._startup_switched)
+        ctk.CTkFrame(box, height=1, fg_color=LINE).pack(fill="x", padx=20, pady=(18, 0))
         row = ctk.CTkFrame(box, fg_color="transparent")
-        row.pack(fill="x", padx=20, pady=(14, 8))
-        button(row, "Save", self._save_settings, "primary", width=110).pack(side="left")
-        button(row, "Forget my Allow choices", self._clear_allowed).pack(side="left", padx=10)
-        self.saved = label(row, "", 13, GREEN)
-        self.saved.pack(side="left")
-        row = ctk.CTkFrame(box, fg_color="transparent")
-        row.pack(fill="x", padx=20, pady=(0, 20))
-        button(row, "Look for updates", self.look_now.set).pack(side="left", padx=(0, 10))
-        self.version_text = label(row, f"Version {setup.VERSION}", 12, MUTED, wraplength=380)
-        self.version_text.pack(side="left")
+        row.pack(anchor="w", padx=20, pady=(16, 0))
+        self.update_button = button(row, "Look for updates", self._look_for_updates, width=210)
+        self.update_button.pack(side="left", padx=(0, 10))
+        button(row, "Forget my Allow choices", self._clear_allowed, width=210).pack(side="left")
+        self.version_text = label(box, f"Version {setup.VERSION}", 12, MUTED, wraplength=430)
+        self.version_text.pack(anchor="w", padx=20, pady=(8, 18))
 
     # ================================================================ settings
-    def _save_settings(self):
-        home = self.home.get().strip().upper()
-        if home and not (len(home) == 2 and home.isascii() and home.isalpha()):
-            messagebox.showerror("MalFusion Guard", "Use a two-letter country code, such as IN or US.")
-            return
-        try:
-            server = clean_server(self.server.get())
-        except CloudError as exc:
-            messagebox.showerror("MalFusion Guard", str(exc))
-            return
-        if self.cloud.signed_in and server != self.cloud.server:
-            if not messagebox.askyesno("MalFusion Guard", "Changing the website signs this PC out. Continue?"):
-                return
-            self._sign_out()
-        self.server.delete(0, "end")
-        self.server.insert(0, server)
-        self.store.data.update(home=home, strict=bool(self.strict.get()), server=server,
-                               downloads=bool(self.auto_scan.get()), banking=bool(self.banking.get()),
-                               auto_update=bool(self.auto_update.get()))
+    def _switched(self, key):
+        item = {"strict": self.strict, "downloads": self.auto_scan, "banking": self.banking, "auto_update": self.auto_update}[key]
+        self.store.data[key] = bool(item.get())
         self.store.save()
-        if setup.is_program() and bool(self.startup_switch.get()) != setup.starts_with_windows():
+        if key == "strict":
+            self._look_again()
+
+    def _startup_switched(self):
+        if setup.is_program():
             setup.start_with_windows(bool(self.startup_switch.get()))
-        self._look_again()
-        self.saved.configure(text="Saved")
-        self.root.after(2500, lambda: self.saved.configure(text=""))
 
     def _look_again(self):
         self.asked.clear()
@@ -600,7 +636,7 @@ class App:
             self.status.pack(anchor="w")
         else:
             self.status.pack_forget()  # the headline then stands in the middle of the card
-        self.dot.configure(text_color=color)
+        self.dot.configure(fg_color=color)
 
     # ================================================================ account
     def _build_gate(self):
@@ -609,6 +645,7 @@ class App:
         gap = 4 if self.compact else 12
         box = card(self.gate)
         box.place(relx=0.5, rely=0.5, anchor="center")
+        ctk.CTkFrame(box, height=gap * 2, fg_color="transparent").pack(side="bottom", padx=30, pady=2)  # as much room below as above
         top = ctk.CTkFrame(box, fg_color="transparent")
         top.pack(padx=30, pady=(gap * 2, 0))
         beside = "left" if self.compact else "top"  # a low window has no room for the logo above the title
@@ -632,43 +669,7 @@ class App:
         self.login_open.pack(fill="x", padx=30, pady=gap)
         self.login_other = button(box, "Use a code instead", lambda: self._sign_in(with_code=True))
         self.login_cancel = button(box, "Cancel", self._cancel_login)
-        self.site_toggle = ctk.CTkButton(box, text="", command=self._toggle_site, height=26, anchor="w", font=(FONT, 12),
-                                         fg_color="transparent", hover_color="#1a2438", text_color=MUTED)
-        self.site_toggle.pack(fill="x", padx=24, pady=(0, gap))
-        self.site_box = ctk.CTkFrame(box, fg_color="transparent")
-        self.gate_server = ctk.CTkEntry(self.site_box, height=34, fg_color=BG, border_color=LINE, text_color=TEXT, font=(FONT, 13))
-        self.gate_server.insert(0, self.store.data["server"])
-        self.gate_server.pack(side="left", fill="x", expand=True)
-        self.gate_save = button(self.site_box, "Save", self._save_site, width=70)
-        self.gate_save.pack(side="left", padx=(8, 0))
-        self.site_open = True
-        self._toggle_site()
         self._reset_gate()
-
-    def _toggle_site(self):
-        self.site_open = not self.site_open
-        self.site_toggle.configure(text=("\u25be" if self.site_open else "\u25b8") + "  Website")
-        if self.site_open:
-            self.site_box.pack(fill="x", padx=30, pady=(0, 8 if self.compact else 20))
-        else:
-            self.site_box.pack_forget()
-
-    def _save_site(self) -> str:
-        """Check and remember the website address. Returns "" (and shows why) when it is not usable."""
-        try:
-            server = clean_server(self.gate_server.get())
-        except CloudError as exc:
-            self._reset_gate(str(exc), RED)
-            if not self.site_open:
-                self._toggle_site()
-            return ""
-        self.store.data["server"] = server
-        self.store.save()
-        for entry in (self.gate_server, self.server):
-            entry.delete(0, "end")
-            entry.insert(0, server)
-        self._reset_gate(f"Guard will sign in at {server}")
-        return server
 
     def _reset_gate(self, message="", color=MUTED):
         self.login_hint.configure(text=message or "Sign in to your MalFusion account to use Guard. "
@@ -678,8 +679,6 @@ class App:
         self.login_open.configure(text="Sign in", state="normal", command=self._sign_in)
         self.login_other.pack_forget()
         self.login_cancel.pack_forget()
-        self.gate_server.configure(state="normal")
-        self.gate_save.configure(state="normal")
 
     def _show_account(self):
         """Show the app or the sign-in screen, whichever matches the account right now."""
@@ -732,14 +731,10 @@ class App:
 
     def _sign_in(self, with_code=False):
         """The website's Allow button signs Guard in. With a code: for a browser that cannot reach Guard or on another device."""
-        server = self._save_site()
-        if not server:
-            return
-        self.gate_server.configure(state="disabled")
-        self.gate_save.configure(state="disabled")
+        server = core.SITE
         self.login_id += 1
         attempt = self.login_id
-        self.login_hint.configure(text=f"Contacting {server}...", text_color=MUTED)
+        self.login_hint.configure(text="Opening the sign-in page...", text_color=MUTED)
         self.login_open.configure(state="disabled")
         self.login_cancel.pack(fill="x", padx=30, pady=(0, 6), after=self.login_open)
 
@@ -1278,8 +1273,7 @@ class App:
                        ("Always allow " + ("address" if event.level == "danger" else "program"), "secondary", always, "always")]
         row = ctk.CTkFrame(body, fg_color="transparent")
         row.pack(fill="x")
-        for text, kind, action, record in choices:
-            button(row, text, lambda a=action, r=record: close(a, r), kind, width=10).pack(side="left", padx=(0, 8))
+        self._row_of_buttons(row, [(text, kind, lambda a=action, r=record: close(a, r)) for text, kind, action, record in choices])
         win.protocol("WM_DELETE_WINDOW", close)
         win.bind("<Escape>", lambda _e: close())
         win.update_idletasks()

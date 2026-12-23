@@ -32,7 +32,7 @@ outside the Windows folder) with their signer, and marks those worth checking. G
    code on the website under `/device`.
 3. Files you scan with Guard appear in **History** on the website, and its warnings in **PC alerts**.
 
-Set the website's address under **Website** on the sign-in screen (default `https://malfusionguard.vercel.app`; for a local test site use `http://127.0.0.1:8000`). Disconnect a PC on the
+The website's address is fixed (`SITE` in `guard_core.py`; change it there for a local test site). Disconnect a PC on the
 website under Settings > Connected PCs. Guard needs a signed-in
 account: before that it shows only the sign-in screen and does **not** watch the PC. Once signed in it also works offline. It
 checks every 5 minutes whether the PC was disconnected on the website, and locks if so. Firewall blocks stay after signing out.
@@ -43,7 +43,8 @@ The first start offers to install Guard for your Windows account: a copy in `%LO
 entry and an entry under Installed apps, where you can remove it. No administrator is needed. **No** runs it from where it is.
 
 Closing the window keeps Guard running next to the clock; right-click the icon to quit. Under **Settings** you can let it start with
-Windows, switch automatic updates off, or choose **Look for updates**.
+Windows, switch automatic updates off, or choose **Look for updates**. Switches are saved at once, and an update keeps all settings. When a
+new version is ready, Guard asks before it restarts; if its window is closed it updates by itself.
 
 Every 6 hours Guard asks the MalFusion website for new tracking-link names and a newer version. An update is installed only when it
 comes from this project's GitHub releases, has exactly the size and SHA-256 the website names, and passes a trial start. This trusts
@@ -65,6 +66,7 @@ administrator and is removed when Guard closes. If another proxy is already set,
 - It checks every 2 seconds and warns after a connection has started, so data may already have been sent, and very short
   connections can be missed.
 - The country is where the address is registered, not necessarily where the server is. Foreign does not mean harmful.
+  Your own country is taken from the region chosen in Windows.
 - Only TCP connections and connected UDP sockets have a visible remote address.
 - Incoming AnyDesk and UltraViewer sessions are read from those programs' own logs, RustDesk sessions from the extra process it
   starts for them. A later version of these programs may behave differently.

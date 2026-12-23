@@ -347,6 +347,16 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(address.refused_link("unl.one", lambda: next(answers), 0), "https://unl.one/x")
         self.assertEqual(address.refused_link("unl.one", mock.Mock(side_effect=OSError), 0), "")
 
+    def test_settings_of_an_older_version_are_kept(self):
+        path = self.dir / "old.json"
+        path.write_text(json.dumps({"home": "IN", "server": "https://old.example", "strict": True, "banking": True, "auto_update": False,
+                                    "allowed_sites": ["bit.ly"]}), encoding="utf-8")
+        store = core.Store(path)
+        store.save()
+        again = core.Store(path).data
+        self.assertEqual([again[k] for k in ("home", "strict", "banking", "auto_update", "allowed_sites")], ["IN", True, True, False, ["bit.ly"]])
+        self.assertNotIn("server", again)
+
     # ---------------------------------------------------------------- one-click sign-in
     def test_browser_brings_the_answer(self):
         login = cloud.BrowserLogin("https://example.com")
@@ -412,7 +422,9 @@ class WatchTests(unittest.TestCase):
             opener = mock.Mock()
             opener.open.return_value.__enter__ = lambda _s, d=sent: io.BytesIO(d)
             opener.open.return_value.__exit__ = lambda *_a: False
-            self.assertEqual(update.download(wanted, file, opener), ok)
+            steps = []
+            self.assertEqual(update.download(wanted, file, opener, steps.append), ok)
+            self.assertEqual(not ok or steps[-1] == 100, True)
             self.assertEqual([f.name for f in file.parent.iterdir()], ["new.exe"] if ok else [])
 
     def test_program_that_does_not_start_is_refused(self):

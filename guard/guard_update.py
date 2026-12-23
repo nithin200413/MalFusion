@@ -14,9 +14,8 @@ import urllib.request
 from pathlib import Path
 
 import guard_install as setup
-from guard_core import DATA_DIR
+from guard_core import DATA_DIR, SITE
 
-SITE = "https://malfusionguard.vercel.app"
 RELEASES = "https://github.com/nithin200413/MalFusion/releases/"
 FILE = DATA_DIR / "update" / "MalFusionGuard.exe"
 MAX_BYTES = 200 * 1024 * 1024
@@ -38,7 +37,7 @@ def offered(info: dict) -> dict | None:
     return {"version": version, "url": url, "sha256": digest, "size": size}
 
 
-def download(update: dict, file: Path = FILE, opener=None) -> bool:
+def download(update: dict, file: Path = FILE, opener=None, progress=lambda percent: None) -> bool:
     """True when the complete, correct file is in place."""
     opener = opener or urllib.request.build_opener(_HttpsOnly)
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -52,6 +51,7 @@ def download(update: dict, file: Path = FILE, opener=None) -> bool:
                     break
                 digest.update(data)
                 handle.write(data)
+                progress(size * 100 // update["size"])
         if size != update["size"] or digest.hexdigest() != update["sha256"]:
             return False
         part.replace(file)
@@ -83,8 +83,8 @@ def works(file: Path = FILE, wait: float = 90) -> bool:
         return False
 
 
-def prepare(update: dict) -> bool:
-    return (intact(update) or download(update)) and works() and intact(update)
+def prepare(update: dict, progress=lambda percent: None) -> bool:
+    return (intact(update) or download(update, progress=progress)) and works() and intact(update)
 
 
 def start(hidden: bool):

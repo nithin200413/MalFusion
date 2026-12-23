@@ -34,6 +34,7 @@ import geoip  # noqa: E402
 import remote_tools  # noqa: E402
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "MalFusionGuard"
+SITE = "https://malfusionguard.vercel.app"  # for a local test site: "http://127.0.0.1:8000"
 RULE_PREFIX = "MalFusion Guard "
 PROGRAM_MARK = "program "  # rule names: "MalFusion Guard 1.2.3.4" or "MalFusion Guard program C:\\x.exe"
 RDP_PORT = 3389
@@ -75,7 +76,7 @@ def windows_country() -> str:
 class Store:
     def __init__(self, path: Path = DATA_DIR / "settings.json"):
         self.path = path
-        self.data = {"home": "", "strict": False, "server": "https://malfusionguard.vercel.app",
+        self.data = {"home": "", "strict": False,
                      "allowed_ips": [], "allowed_programs": [],
                      "ask_links": True, "no_install": False, "asked_startup": False, "auto_update": True, "allowed_sites": [],
                      "downloads": False, "banking": False}  # both need the user's consent, so off at first
