@@ -1124,7 +1124,7 @@ class App:
     # ================================================================ events
     def _add(self, event: core.Event):
         row = self.table.insert("", 0, tags=(event.level,), values=(
-            "Link" if event.kind == "link" else "Screen sharing" if event.kind == "share" else "Remote access" if event.kind != "address" else LABELS[event.level],
+            "Link" if event.kind == "link" else "Screen sharing" if event.kind == "share" else "Remote access" if event.kind != "address" else ("Foreign" if event.only_foreign else LABELS[event.level]),
             f"{event.program} ({event.tool})" if event.kind in ("remote", "share") else event.program,
             event.ip or "-", event.port or "-", event.country or "-", time.strftime("%H:%M:%S")))
         self.rows[row] = event
@@ -1156,7 +1156,7 @@ class App:
                  "removed": "In Recycle Bin", "failed": "Action failed"}
         if not self.recent.exists(event.event_id):
             what = {"remote": "Remote access", "share": "Screen shared", "link": "Tracking link" if event.level == "danger" else "Short link", "rdp": "Remote Desktop", "screen": "Bank page open", "download": "Download",
-                    "startup": "New startup"}.get(event.kind, LABELS[event.level])
+                    "startup": "New startup"}.get(event.kind, ("Foreign" if event.only_foreign else LABELS[event.level]))
             self.recent.insert("", 0, iid=event.event_id, tags=(event.level,), values=(
                 time.strftime("%H:%M"), what, event.program, names[action]))
             for old in self.recent.get_children()[100:]:
@@ -1174,7 +1174,8 @@ class App:
                  "share": "Your screen is being shared", "rdp": "Someone may see or control this screen",
                  "screen": "Stop: do not use your bank now", "startup": "New program in Windows startup",
                  "download": "Dangerous download" if event.level == "danger" else "Suspicious download"}.get(
-            event.kind, "Known malicious server" if event.level == "danger" else "Suspicious foreign connection")
+            event.kind, "Known malicious server" if event.level == "danger" else "Foreign connection" if event.only_foreign else
+            "Suspicious foreign connection")
         headline = {"remote": f"Incoming {event.tool} session" if event.live else f"{event.tool} is running",
                     "link": f"A link to {event.tool} is being opened",
                     "share": f"{event.tool} is showing your screen to others",

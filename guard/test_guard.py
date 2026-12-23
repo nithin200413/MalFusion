@@ -357,6 +357,13 @@ class WatchTests(unittest.TestCase):
         self.assertEqual([again[k] for k in ("home", "strict", "banking", "auto_update", "allowed_sites")], ["IN", True, True, False, ["bit.ly"]])
         self.assertNotIn("server", again)
 
+    def test_strict_question_is_not_called_suspicious(self):
+        def only_foreign(**kw):
+            return core.judge(core.Event(RU, 443, "a.exe", r"C:\a.exe", 1), "IN", **{"strict": True, "listed": False, "signed": True, **kw}).only_foreign
+        self.assertTrue(only_foreign())
+        for other in ({"signed": False}, {"listed": True}, {"strict": False}):
+            self.assertFalse(only_foreign(**other), other)
+
     # ---------------------------------------------------------------- one-click sign-in
     def test_browser_brings_the_answer(self):
         login = cloud.BrowserLogin("https://example.com")

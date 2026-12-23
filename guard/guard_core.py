@@ -245,6 +245,7 @@ class Event:
     # access) | link (a tracking link waits for a decision) | share (a website shows this screen to others) | download | startup
     kind: str = "address"
     tool: str = ""
+    only_foreign: bool = False  # asked only because of "Ask about every foreign address"; nothing suspicious was found
     live: bool = False  # kind remote: someone is connecting now, not just "the program is running"
     event_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
@@ -271,10 +272,10 @@ def judge(event: Event, home: str, strict: bool, listed: bool, signed: bool | No
             if USER_FOLDERS.search(event.path):
                 event.reasons.append("It runs from a folder any program can write to, where malware often hides.")
         elif strict:
-            event.level = "warning"
+            event.level, event.only_foreign = "warning", True
             event.reasons.append("You asked to be warned about every foreign address.")
     if listed:
-        event.level = "danger"
+        event.level, event.only_foreign = "danger", False
         event.reasons.insert(0, "The address is on a public list of malicious servers.")
     return event
 
