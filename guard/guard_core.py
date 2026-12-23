@@ -19,6 +19,7 @@ import time
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 import psutil
@@ -76,7 +77,7 @@ class Store:
         self.path = path
         self.data = {"home": "", "strict": False, "server": "https://malfusionguard.vercel.app",
                      "allowed_ips": [], "allowed_programs": [],
-                     "ask_links": True, "allowed_sites": [],
+                     "ask_links": True, "no_install": False, "asked_startup": False, "auto_update": True, "allowed_sites": [],
                      "downloads": False, "banking": False}  # both need the user's consent, so off at first
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))
@@ -344,6 +345,7 @@ def file_version_strings(path: str) -> list[str]:
 
 
 # Programs that write a line to their own log the moment somebody connects to this PC (not for outgoing sessions).
+ULTRAVIEWER_ENDS = [Path(os.path.expandvars(rf"%{v}%\UltraViewer\ConnectionLog.log")) for v in ("ProgramFiles(x86)", "ProgramFiles")]
 # product -> (pattern with the other side's id and perhaps name, log files)
 SESSION_LOGS = {
     "AnyDesk": (re.compile(r"Accept request from (?P<id>\d+)"),
@@ -351,6 +353,10 @@ SESSION_LOGS = {
     "UltraViewer": (re.compile(r"^[^|\r\n]+\|(?P<id>\d+)\|(?P<name>[^|\r\n]*)\|[^|\r\n]*\|[^|\r\n]+", re.M),
                     (r"%APPDATA%\UltraViewer\Connection_IN_Log.txt",)),
 }
+
+
+# RustDesk starts a second process with this argument when somebody connects, and only then.
+SESSION_PROCESS = {"RustDesk": "--cm"}
 
 
 class SessionLogs:
@@ -377,6 +383,40 @@ class SessionLogs:
             return False
         return bool(files)
 
+    def open_session(self, tool: str, started: float) -> str:
+        """Who was already connected before Guard looked for the first time, or ''. `started`: when the program was started."""
+        files = [f for f in self.logs.get(tool, (None, []))[1] if f.is_file()]
+        for file in files:
+            try:
+                with file.open("rb") as handle:
+                    handle.seek(max(0, file.stat().st_size - self.MAX_READ))
+                    text = handle.read().decode("latin-1")
+                changed = file.stat().st_mtime
+                finds = list(self.logs[tool][0].finditer(text))
+                if not finds or changed < started:
+                    continue
+                if tool == "AnyDesk":
+                    # "Session count: (1, 1)" after the request means open, 0 means closed. Times in this log are UTC.
+                    when = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[^\n]*$", text[:finds[-1].start()])
+                    begun = datetime.fromisoformat(when[1]).replace(tzinfo=timezone.utc).timestamp() if when else 0
+                    counts = re.findall(r"Session count: \(?(\d+)", text[finds[-1].end():])
+                    if begun < started or not counts or counts[-1] == "0":
+                        continue
+                elif tool == "UltraViewer":
+                    # Written when a session starts; the program's other log is written when one ends.
+                    if any(end.stat().st_mtime >= changed for end in ULTRAVIEWER_ENDS if end.is_file()):
+                        continue
+                return self._who(tool, finds[-1])
+            except (OSError, ValueError):
+                continue
+        return ""
+
+    @staticmethod
+    def _who(tool: str, match) -> str:
+        who = match.groupdict()
+        name = (who.get("name") or "").encode("latin-1").decode("utf-8", "replace").strip()[:60]
+        return f"{name} ({tool} ID {who['id']})" if name else f"{tool} ID {who['id']}"
+
     def poll(self) -> dict[str, str]:
         """product -> who is connecting"""
         found = {}
@@ -402,9 +442,7 @@ class SessionLogs:
                 # A line that is only half written is read again next time.
                 self.offsets[file] = start + max(text.rfind("\n") + 1, matches[-1].end() if matches else 0)
                 if matches:
-                    who = matches[-1].groupdict()
-                    name = (who.get("name") or "").encode("latin-1").decode("utf-8", "replace").strip()[:60]
-                    found[tool] = f"{name} ({tool} ID {who['id']})" if name else f"{tool} ID {who['id']}"
+                    found[tool] = self._who(tool, matches[-1])
         return found
 
 
@@ -417,6 +455,7 @@ class RemoteWatch:
         self.store, self.logs = store, logs or SessionLogs()
         self.products: dict[str, tuple[str, bool]] = {}  # path -> (product or '', renamed)
         self.active: set[str] = set()
+        self.first, self.session_pids = True, set()
         self.connected: list[Event] = []  # remote access that is on the internet right now, allowed or not
         self.lock = threading.Lock()
 
@@ -424,7 +463,22 @@ class RemoteWatch:
         with self.lock:
             self.active.clear()
             self.connected = []
+            self.first, self.session_pids = True, set()
             self.logs.reset()
+
+    @staticmethod
+    def _session_process(tool: str, pid: int) -> bool:
+        try:
+            return tool in SESSION_PROCESS and SESSION_PROCESS[tool] in psutil.Process(pid).cmdline()[1:]
+        except (psutil.Error, OSError):
+            return False
+
+    @staticmethod
+    def _started(pid: int) -> float:
+        try:
+            return psutil.Process(pid).create_time()
+        except (psutil.Error, OSError):
+            return float("inf")
 
     def identify(self, name: str, path: str) -> tuple[str, bool]:
         key = (path or name).lower()
@@ -442,7 +496,18 @@ class RemoteWatch:
             if tool:
                 running.setdefault((path or name).lower(), (tool, renamed, name, path, []))[4].append(process.pid)
         with self.lock:
-            sessions = self.logs.poll()
+            sessions, already = self.logs.poll(), set()
+            first, self.first = self.first, False
+        now_pids = {pid for tool, _, _, _, pids in running.values() for pid in pids if self._session_process(tool, pid)}
+        for tool, _, _, _, pids in running.values():
+            if now_pids & set(pids) - self.session_pids:
+                sessions.setdefault(tool, f"Someone using {tool}")
+                already |= {tool} if first else set()
+            elif first and tool in self.logs.logs and tool not in sessions:
+                if who := self.logs.open_session(tool, min(map(self._started, pids))):
+                    sessions[tool] = who
+                    already.add(tool)
+        self.session_pids = now_pids
         events, current, online = [], set(), []
         for key, (tool, renamed, name, path, pids) in running.items():
             current.add(key)
@@ -458,7 +523,7 @@ class RemoteWatch:
             if renamed:
                 event.level = "danger"
                 event.reasons.append(f"The file is really {tool} but was renamed to {name}, which can be a disguise.")
-            elif self.logs.covers(tool):
+            elif self.logs.covers(tool) or tool in SESSION_PROCESS:
                 event.level = "notice"
                 event.reasons.append("Guard warns you when somebody connects.")
             if path and path.lower() in self.store.data["allowed_programs"]:
@@ -472,7 +537,7 @@ class RemoteWatch:
             name, path, pid = (on_internet or parts)[0]
             allowed = any(p.lower() in self.store.data["allowed_programs"] for _, p, _ in parts if p)
             events.append(Event("", 0, name, path, pid, level="ok" if allowed else "danger", kind="remote", tool=tool,
-                                live=True, reasons=[f"{who} is connecting to this PC.",
+                                live=True, reasons=[f"{who} is {'already connected' if tool in already else 'connecting'} to this PC.",
                                                     "They may see your screen and use your mouse and keyboard."]))
         for conn in connections:
             if conn.laddr and conn.laddr.port == RDP_PORT and conn.raddr and conn.status == psutil.CONN_ESTABLISHED:

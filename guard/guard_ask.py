@@ -9,6 +9,7 @@ name of the site, not the rest of the link. When Guard is not running, browsers 
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import socket
 import socketserver
@@ -17,7 +18,7 @@ import time
 import winreg
 from urllib.parse import urlsplit
 
-from guard_links import DOMAINS, SHORTENERS
+from guard_links import known
 
 PAC_NAME = "/malfusion-guard.pac"
 SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
@@ -31,11 +32,11 @@ def listed(host: str) -> str:
     """'logger', 'shortener' or ''"""
     parts = host.lower().rstrip(".").split(".")
     names = {".".join(parts[i:]) for i in range(len(parts))}
-    return "logger" if names & set(DOMAINS) else "shortener" if names & set(SHORTENERS) else ""
+    return "logger" if names & known["loggers"] else "shortener" if names & known["shorteners"] else ""
 
 
 def pac(port: int) -> str:
-    names = json.dumps(dict.fromkeys([*DOMAINS, *SHORTENERS], 1))
+    names = json.dumps(dict.fromkeys(sorted(known["loggers"] | known["shorteners"]), 1))
     return ("var names = " + names + """;
 function FindProxyForURL(url, host) {
   host = host.toLowerCase().replace(/\\.$/, "");
@@ -63,7 +64,7 @@ class ProxySetting:
 
     def ours(self) -> bool:
         url = str(self._read("AutoConfigURL") or "")
-        return url.startswith("http://127.0.0.1:") and url.endswith(PAC_NAME)
+        return url.startswith("http://127.0.0.1:") and PAC_NAME in url
 
     def taken(self) -> bool:
         """Another proxy is in use, for example at a company. Guard must not replace it."""
@@ -72,8 +73,9 @@ class ProxySetting:
     def set(self, port: int) -> bool:
         if self.taken():
             return False
+        version = hashlib.sha256(pac(port).encode()).hexdigest()[:8]  # a new address makes browsers read new names
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, self.key) as key:
-            winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, f"http://127.0.0.1:{port}{PAC_NAME}")
+            winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, f"http://127.0.0.1:{port}{PAC_NAME}?{version}")
         self._announce()
         return True
 
@@ -132,6 +134,11 @@ class LinkAsker:
             threading.Thread(target=self.server.serve_forever, daemon=True).start()
         return self.setting.set(self.port)
 
+    def refresh(self):
+        """Tell the browsers that there are new names."""
+        if self.server and self.setting.ours():
+            self.setting.set(self.port)
+
     def stop(self):
         self.setting.clear()
         if self.server:
@@ -178,7 +185,7 @@ class LinkAsker:
         head, rest = head.split(b"\r\n\r\n", 1)
         lines = head.decode("latin-1").split("\r\n")
         method, target, _ = lines[0].split(" ", 2)
-        if target == PAC_NAME:
+        if target.split("?")[0] == PAC_NAME:
             return self._answer(client, "200 OK", "application/x-ns-proxy-autoconfig", pac(self.port))
         tunnel = method == "CONNECT"
         parts = urlsplit("//" + target if tunnel else target)

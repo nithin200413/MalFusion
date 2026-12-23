@@ -7,8 +7,8 @@ A small Windows program that watches this PC's internet connections and asks bef
 | Address is on a public list of malicious servers | Red warning, asks to block |
 | Foreign address, and the program has no valid digital signature | Warning, asks to block |
 | Foreign address, signed program (browsers, Windows) | Listed only |
-| Someone connects to this PC with AnyDesk or UltraViewer | Red warning, offers to close or block it. The program just running is only listed |
-| Another remote-access program starts (TeamViewer, RustDesk, VNC and others), or any of them under a false name | Warning, offers to close or block it |
+| Someone connects to this PC with AnyDesk, UltraViewer or RustDesk, or is already connected when Guard starts | Red warning, offers to close or block it. The program just running is only listed |
+| Another remote-access program starts (TeamViewer, VNC and others), or any of them under a false name | Warning, offers to close or block it |
 | A website such as Google Meet starts sharing your screen or a window (Chrome, Edge and similar browsers) | Warning, offers to stop the sharing. Joining a meeting shows nothing |
 | Another computer connects through Windows Remote Desktop | Red warning, opens the setting to turn it off |
 | A new program without a valid signature is added to Windows startup | Warning, opens the startup settings |
@@ -24,16 +24,31 @@ approval. Undo it in the Blocked tab. Nothing is ever blocked without your click
 The **Startup** page lists programs that start with Windows (registry, Startup folders, sign-in tasks, automatic services
 outside the Windows folder) with their signer, and marks those worth checking. Guard does not change them itself.
 
-## Sign in with a code
+## Sign in
 
-1. In Guard choose **Sign in**. It shows a code and opens the website.
-2. Sign in there if asked, type the code (or click **Copy** in Guard and paste it), check the PC name and click **Allow**. Your password is never typed into Guard.
+1. In Guard choose **Sign in**. It opens the website in your browser.
+2. Sign in there if asked and click **Allow**. The browser hands the approval back to Guard, which continues by itself. Your password
+   is never typed into Guard. If that does not work, or you want to use another device, choose **Use a code instead** and type the
+   code on the website under `/device`.
 3. Files you scan with Guard appear in **History** on the website, and its warnings in **PC alerts**.
 
 Set the website's address under **Website** on the sign-in screen (default `https://malfusionguard.vercel.app`; for a local test site use `http://127.0.0.1:8000`). Disconnect a PC on the
 website under Settings > Connected PCs. Guard needs a signed-in
 account: before that it shows only the sign-in screen and does **not** watch the PC. Once signed in it also works offline. It
 checks every 5 minutes whether the PC was disconnected on the website, and locks if so. Firewall blocks stay after signing out.
+
+## Install, tray and updates
+
+The first start offers to install Guard for your Windows account: a copy in `%LOCALAPPDATA%\Programs\MalFusion Guard`, a Start menu
+entry and an entry under Installed apps, where you can remove it. No administrator is needed. **No** runs it from where it is.
+
+Closing the window keeps Guard running next to the clock; right-click the icon to quit. Under **Settings** you can let it start with
+Windows, switch automatic updates off, or choose **Look for updates**.
+
+Every 6 hours Guard asks the MalFusion website for new tracking-link names and a newer version. An update is installed only when it
+comes from this project's GitHub releases, has exactly the size and SHA-256 the website names, and passes a trial start. This trusts
+the website and the GitHub repository, so protect both accounts with two-step verification. Versions before 2.0.0 cannot update
+themselves: replace them once by hand.
 
 ## Ask before opening tracking links
 
@@ -50,8 +65,8 @@ administrator and is removed when Guard closes. If another proxy is already set,
   connections can be missed.
 - The country is where the address is registered, not necessarily where the server is. Foreign does not mean harmful.
 - Only TCP connections and connected UDP sockets have a visible remote address.
-- Incoming AnyDesk and UltraViewer sessions are read from those programs' own logs. A session that began before Guard was
-  started or signed in is not reported, and a later version of the program may log differently.
+- Incoming AnyDesk and UltraViewer sessions are read from those programs' own logs, RustDesk sessions from the extra process it
+  starts for them. A later version of these programs may behave differently.
 - Guard can ask only about sites on its list. A new tracking site with an unknown name is not noticed. Programs that ignore the Windows
   proxy settings, and some VPNs, are not covered. Links are not checked while Guard is closed, paused or signed out.
 - Tracking links are blocked by name in the Windows hosts file. New, unlisted or custom domains still work, and so do a browser
@@ -64,11 +79,12 @@ administrator and is removed when Guard closes. If another proxy is already set,
   that. Only the Downloads folder itself is watched, not archives, and files over 100 MB are skipped.
 - Bank pages are recognised by the title of the open browser tab, so some are missed and an article about a bank can match.
 - Tasks under `\Microsoft\`, drivers and other hidden ways to start are not listed on the Startup page.
-- It is not an antivirus. It must be running to warn you; it does not start with Windows.
+- It is not an antivirus. It must be running to warn you: let it start with Windows, and close its window instead of quitting it.
 
 ## Privacy
 
-Country lookups are offline. The only downloads are block lists from abuse.ch (Feodo Tracker) and Emerging Threats. If you
+Country lookups are offline. The only downloads are block lists from abuse.ch (Feodo Tracker) and Emerging Threats, and
+the link names and updates from the MalFusion website and GitHub. If you
 sign in, files you choose to scan, new downloads if you switched that on, and each warning (program or file name, address, country, your choice) go to your MalFusion account;
 other connections are never sent. The sign-in token is encrypted for your Windows user. Browser window titles are checked
 for the screen-sharing bar, and for bank names only if you allow it and only during remote access. They are never saved or sent; a
@@ -79,7 +95,17 @@ screen-sharing or remote-access warning sends the website or program name, not w
 ```powershell
 python -m pip install -r requirements.txt
 python -m unittest test_guard
-.\build.ps1        # creates dist\MalFusionGuard.exe
+.\build.ps1                       # creates dist\MalFusionGuard.exe and updates guard_info.json for the website
+.\build.ps1 -NoInfo               # only the .exe, for trying something out
+.\build.ps1 -Thumbprint <sha1>    # also signs it with a code-signing certificate from your Windows store
 ```
 
-The .exe is not code-signed, so SmartScreen or an antivirus may warn about it.
+Without a certificate SmartScreen or an antivirus may warn about the .exe.
+
+## Release a new version
+
+1. Raise `VERSION` in `guard_install.py`, run the tests and `.\build.ps1`.
+2. On GitHub create the release `guard-v<version>`, mark it as latest, and upload **exactly** that `dist\MalFusionGuard.exe`.
+3. Then commit and push, including `apps/devices/guard_info.json`. Installed copies update themselves within about 6 hours.
+
+Building again gives a different file, so after another build both the upload and `guard_info.json` must be replaced.

@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 import uuid
 import winreg
@@ -310,6 +311,7 @@ class StartupWatch:
         new = [item for key, item in items.items() if key not in self.known]
         self.known = set(items)
         events = []
+        new = [item for item in new if not (item.name == "MalFusion Guard" and item.path.lower() == sys.executable.lower())]
         for item in complete(new, self.signatures, False) if new else []:
             if item.enabled and item.level == "warning":
                 events.append(Event("", 0, item.name, item.path, 0, level="warning", kind="startup", tool=item.tool,

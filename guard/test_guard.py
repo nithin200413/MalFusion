@@ -1,4 +1,7 @@
 """python -m unittest test_guard   (never changes the firewall)"""
+import hashlib
+import http.client
+import io
 import json
 import shutil
 import socket
@@ -15,7 +18,9 @@ from unittest import mock
 import guard_cloud as cloud
 import guard_ask as asking
 import guard_core as core
+import guard_install as setup
 import guard_links as links
+import guard_update as update
 import guard_watch as watch
 
 Addr = namedtuple("Addr", "ip port")
@@ -104,7 +109,7 @@ class GuardTests(unittest.TestCase):
     def test_remote_tools_by_name(self):
         for name, tool in (("AnyDesk.exe", "AnyDesk"), ("UltraViewer_Desktop.exe", "UltraViewer"),
                            ("TeamViewer_Service.exe", "TeamViewer"), ("quickassist.exe", "Quick Assist"),
-                           ("rustdesk.exe", "RustDesk"), ("tvnserver.exe", "VNC")):
+                           ("tvnserver.exe", "VNC")):
             events = self.remote([(5, name, "C:\\x\\" + name)])[1]
             self.assertEqual([(e.tool, e.level, e.ask) for e in events], [(tool, "warning", True)], name)
         for name in ("chrome.exe", "explorer.exe", "svchost.exe", "msrating.exe", "Code.exe"):
@@ -156,6 +161,39 @@ class GuardTests(unittest.TestCase):
             with log.open("a", newline="") as f:
                 f.write("\n" + line)
             self.assertEqual([e.ask for e in self.remote(running, watch=w)[1]], [False], tool)
+
+    def test_rustdesk_asks_when_its_session_process_starts(self):
+        w = core.RemoteWatch(self.store, core.SessionLogs({}))
+        server, session = (5, "rustdesk.exe", r"C:\x\rustdesk.exe"), (6, "rustdesk.exe", r"C:\x\rustdesk.exe")
+        with mock.patch.object(w, "_session_process", lambda tool, pid: pid == 6):
+            self.assertEqual([(e.level, e.live) for e in self.remote([server], watch=w)[1]], [("notice", False)])
+            events = self.remote([server, session], watch=w)[1]
+            self.assertEqual([(e.level, e.live, e.tool) for e in events], [("danger", True, "RustDesk")])
+            self.assertEqual(self.remote([server, session], watch=w)[1], [])
+            self.remote([server], watch=w)
+            self.assertEqual(len(self.remote([server, session], watch=w)[1]), 1)
+
+    def test_session_that_was_open_before_guard_started(self):
+        begun = "info 2026-11-17 14:30:44.522 lsvc anynet.any_socket - Accept request from 222333444 (via relay).\n"
+        opened, closed = "info lctrl ad_app.control - Session count: (1, 1).\n", "info lctrl ad_app.control - Session count: (0, 0).\n"
+        at = core.datetime(2026, 11, 17, 14, 30, 44, tzinfo=core.timezone.utc).timestamp()
+        for text, started, found in ((begun + closed + opened, at - 60, 1), (begun + opened + closed, at - 60, 0), (begun + opened, at + 60, 0)):
+            log, w = self.session_watch("AnyDesk", "ad.trace")
+            log.write_text(text)
+            with mock.patch.object(w, "_started", return_value=started):
+                live = [e for e in self.remote([(5, "AnyDesk.exe", r"C:\x\AnyDesk.exe")], watch=w)[1] if e.live]
+            self.assertEqual(len(live), found, text)
+            self.assertTrue(all("already connected" in e.reasons[0] for e in live))
+        log, w = self.session_watch("UltraViewer", "in.txt")
+        end = self.dir / "end.log"
+        log.write_text("23/12/2026 5.00.00 PM|22222222|RAVI|RandomPass|1.2.3.4\n")
+        for offset, found in ((-50, "RAVI (UltraViewer ID 22222222)"), (50, "")):
+            end.write_text("x")
+            stamp = log.stat().st_mtime + offset
+            core.os.utime(end, (stamp, stamp))
+            with mock.patch.object(core, "ULTRAVIEWER_ENDS", [end]):
+                self.assertEqual(w.logs.open_session("UltraViewer", log.stat().st_mtime - 100), found)
+                self.assertEqual(w.logs.open_session("UltraViewer", log.stat().st_mtime + 100), "")
 
     def test_half_written_log_line_is_read_again(self):
         log, w = self.session_watch("AnyDesk", "ad.trace")
@@ -293,6 +331,107 @@ class WatchTests(unittest.TestCase):
 
     def test_real_startup_list_can_be_read(self):
         self.assertIsInstance(watch.quick_items(), list)
+
+    # ---------------------------------------------------------------- one-click sign-in
+    def test_browser_brings_the_answer(self):
+        login = cloud.BrowserLogin("https://example.com")
+        port = int(cloud.parse_qs(cloud.urlsplit(login.page).query)["port"][0])
+        self.assertNotIn(login.verifier, login.page)
+
+        def visit(path):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", path)
+            answer = c.getresponse()
+            return answer.status, answer.getheader("Location")
+        for path in ("/", "/signed-in?code=x", "/signed-in?code=x&state=wrong"):
+            self.assertEqual(visit(path)[0], 404)
+        self.assertFalse(login.done.is_set())
+        c = cloud.Cloud(self.dir / "account.bin")
+
+        def finish():
+            login.done.wait(5)
+            with mock.patch.object(c, "_call", return_value=(200, {"username": "a", "token": "mfd_x"})) as call:
+                c.finish(login)
+            self.sent = call.call_args[0][1]
+            login.close(True)
+        worker = threading.Thread(target=finish)
+        worker.start()
+        self.assertEqual(visit(f"/signed-in?code=abc&state={login.state}"), (302, "https://example.com/device/connected?ok=1"))
+        worker.join(5)
+        self.assertEqual(self.sent, {"device_code": "abc", "verifier": login.verifier})
+        self.assertTrue(cloud.Cloud(c.path).signed_in)
+
+    # ---------------------------------------------------------------- names from the website
+    def test_names_from_the_website(self):
+        saved = self.dir / "sites.json"
+        bad = ["google.com", "x'; calc '", "a b.com", "localhost", "1.2.3.4", "UPPER.com", "-a.com", 5, None, "a" * 120 + ".com", "co.in"]
+        with mock.patch.dict(links.known, {k: set(v) for k, v in links.known.items()}):
+            self.assertTrue(links.add_names({"loggers": ["new-logger.test", *bad], "shorteners": "bit.ly"}, saved))
+            self.assertEqual(links.known["loggers"] - set(links.DOMAINS), {"new-logger.test"})
+            self.assertEqual(asking.listed("www.new-logger.test"), "logger")
+            self.assertFalse(links.add_names({"loggers": ["new-logger.test"]}, saved))
+            links.known["loggers"].discard("new-logger.test")
+            links.load_names(saved)
+            self.assertIn("new-logger.test", links.known["loggers"])
+            links.add_names({"loggers": [f"{'x' * 60}{i}.test" for i in range(1500)]}, None)
+            self.assertLess(len(links.arguments(True)), 32000)
+        for wrong in ({}, {"loggers": 5}, {"loggers": {"a": 1}}):
+            self.assertFalse(links.add_names(wrong, None))
+
+    # ---------------------------------------------------------------- updates
+    def test_only_a_correct_newer_update_is_accepted(self):
+        good = {"version": "99.0.0", "url": update.RELEASES + "download/v/MalFusionGuard.exe", "sha256": "a" * 64, "size": 10}
+        self.assertEqual(update.offered(good), good)
+        for change in ({"version": setup.VERSION}, {"version": "1.0"}, {"version": "x"}, {"version": 99}, {"url": "https://evil.com/a.exe"},
+                       {"url": "http" + update.RELEASES[5:] + "a.exe"}, {"url": update.RELEASES + "../../evil/a.exe"}, {"sha256": "a"},
+                       {"sha256": None}, {"size": 0}, {"size": True}, {"size": 10**12}):
+            self.assertIsNone(update.offered({**good, **change}), change)
+        self.assertIsNone(update.offered({}))
+        self.assertGreater(setup.number("2.10.0"), setup.number("2.9.9"))
+
+    def test_download_is_kept_only_with_the_right_content(self):
+        data, file = b"MZ new program", self.dir / "u" / "new.exe"
+        right = {"url": "x://", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        for sent, wanted, ok in ((data, right, True), (data + b"!", right, False), (data[:-1], right, False), (b"MZ old program", right, False)):
+            file.unlink(missing_ok=True)
+            opener = mock.Mock()
+            opener.open.return_value.__enter__ = lambda _s, d=sent: io.BytesIO(d)
+            opener.open.return_value.__exit__ = lambda *_a: False
+            self.assertEqual(update.download(wanted, file, opener), ok)
+            self.assertEqual([f.name for f in file.parent.iterdir()], ["new.exe"] if ok else [])
+
+    def test_program_that_does_not_start_is_refused(self):
+        self.assertFalse(update.works(self.dir / "missing.exe"))
+        with mock.patch.object(update.subprocess, "Popen", return_value=mock.Mock(wait=mock.Mock(return_value=1))):
+            self.assertFalse(update.works(self.dir / "a.exe"))
+
+    # ---------------------------------------------------------------- install
+    def test_single_copy(self):
+        name = "MalFusionGuardTest" + str(core.os.getpid())
+        first, second, heard = setup.SingleCopy(name), setup.SingleCopy(name), []
+        self.assertTrue(first.claim())
+        self.assertFalse(second.claim())
+        first.listen(lambda what: (heard.append(what), what == "quit" and first.release()))
+        second.tell("show")
+        self.assertTrue(second.replace(5))
+        self.assertIn("show", heard)
+        self.assertIn("quit", heard)
+        second.release()
+
+    def test_start_with_windows(self):
+        run, approved = r"Software\MalFusionGuardTest\Run", r"Software\MalFusionGuardTest\Approved"
+        with mock.patch.multiple(setup, RUN_KEY=run, APPROVED_KEY=approved):
+            self.assertFalse(setup.starts_with_windows())
+            setup.start_with_windows(True, Path(r"C:\Program Files\a.exe"))
+            self.assertTrue(setup.starts_with_windows())
+            self.assertEqual(setup._read(run, setup.NAME), r'"C:\Program Files\a.exe" --tray')
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, approved) as key:
+                winreg.SetValueEx(key, setup.NAME, 0, winreg.REG_BINARY, b"\x03" + b"\0" * 11)
+            self.assertFalse(setup.starts_with_windows())  # switched off in Task Manager
+            setup.start_with_windows(False)
+            self.assertFalse(setup.starts_with_windows())
+        for key in (run, approved, r"Software\MalFusionGuardTest"):
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
 
     # ---------------------------------------------------------------- false alarms
     def test_guard_does_not_warn_about_itself(self):

@@ -16,17 +16,21 @@ from tkinter import filedialog, messagebox, ttk
 from urllib.parse import quote
 
 import customtkinter as ctk
+import pystray
 from PIL import Image
 
 import guard_ask as asking
 import guard_core as core
+import guard_install as setup
 import guard_links as links
+import guard_update as update
 import guard_watch as watch
-from guard_cloud import SCAN_TYPES, Cloud, CloudError, clean_server
+from guard_cloud import SCAN_TYPES, BrowserLogin, Cloud, CloudError, clean_server
 
 POLL_SECONDS = 2
 MAX_SCAN_BYTES = 100 * 1024 * 1024
 STARTUP_SECONDS = 20  # how often to look for new startup entries
+NEWS_SECONDS = 6 * 3600  # how often to look for a new version and new link sites
 CHECK_SECONDS = 300  # how often to ask the website whether this PC is still signed in
 # Same palette as the website
 BG, SIDE, CARD, LINE = "#070b14", "#0a101d", "#0e1524", "#2a3752"
@@ -66,8 +70,10 @@ class App:
     PAGES = (("overview", "Overview"), ("connections", "Connections"), ("scan", "Scan a file"),
              ("startup", "Startup"), ("blocked", "Blocked"), ("settings", "Settings"))
 
-    def __init__(self, root: ctk.CTk):
+    def __init__(self, root: ctk.CTk, hidden: bool = False):
         self.root = root
+        links.load_names()
+        self.tray, self.told_tray, self.update_ready, self.look_now = None, False, False, threading.Event()
         self.store, self.blocklist, self.cloud = core.Store(), core.BlockList(), Cloud()
         self.signatures = core.Signatures()
         self.monitor = core.Monitor(self.store, self.blocklist, self.signatures)
@@ -100,7 +106,121 @@ class App:
         threading.Thread(target=self._watch, daemon=True).start()
         threading.Thread(target=self._send_alerts, daemon=True).start()
         threading.Thread(target=self._scan_downloads, daemon=True).start()
+        threading.Thread(target=self._news, daemon=True).start()
         root.after(300, self._drain)
+        root.protocol("WM_DELETE_WINDOW", self._hide)
+        root.protocol("WM_SAVE_YOURSELF", self.asker.setting.clear)  # Windows is shutting down
+        self._start_tray()
+        if hidden and self.tray:
+            root.withdraw()
+            if not self.cloud.signed_in:
+                root.after(3000, lambda: self._notify("Sign in to start protecting this PC."))
+
+    # ================================================================ tray
+    def _start_tray(self):
+        def item(text, what, **kw):
+            return pystray.MenuItem(text, lambda: self.results.put(("tray", what)), **kw)
+        try:
+            self.tray = pystray.Icon("MalFusionGuard", Image.open(FILES / "logo.png"), "MalFusion Guard", pystray.Menu(
+                item("Open MalFusion Guard", "show", default=True),
+                item(lambda _i: "Resume protection" if self.paused.is_set() else "Pause protection", "pause"),
+                item("Look for updates", "update"), pystray.Menu.SEPARATOR, item("Quit (stops protection)", "quit")))
+            self.tray.run_detached()
+        except Exception:  # without a tray the window must stay reachable
+            self.tray = None
+
+    def _got_tray(self, what):
+        if what == "show":
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        elif what == "pause":
+            self._toggle_pause()
+            self.tray.update_menu()
+        elif what == "update":
+            self.look_now.set()
+        elif what == "quit":
+            self.quit()
+
+    def _hide(self):
+        if not self.tray:
+            self.quit()
+            return
+        self.root.withdraw()
+        if not self.told_tray:
+            self.told_tray = True
+            self._notify("Guard keeps running here. Right-click the icon to quit.")
+
+    def _notify(self, text):
+        try:
+            self.tray.notify(text, "MalFusion Guard")
+        except Exception:
+            pass
+
+    def quit(self):
+        self.asker.stop()  # browsers go back to connecting directly
+        if self.tray:
+            self.tray.stop()
+        self.root.destroy()
+
+    # ================================================================ news: link sites and new versions
+    def _news(self):
+        refused = set()  # versions that did not download or start: not tried again until Guard restarts
+        while True:
+            asked = self.look_now.is_set()
+            self.look_now.clear()
+            try:
+                info = self.cloud.info(update.SITE)
+                if links.add_names(info):
+                    self.results.put(("new_names", None))
+                new = update.offered(info)
+                if not new:
+                    if asked:
+                        self.results.put(("notice", f"You have the newest version ({setup.VERSION})." if info else
+                                          "The website could not be reached. Try again later."))
+                elif not setup.is_installed_copy() or not self.store.data["auto_update"] and not asked:
+                    self.results.put(("notice", f"Version {new['version']} is available. " + (
+                        "Choose Look for updates to install it." if setup.is_installed_copy() else "Download it from the website.")))
+                elif new["version"] not in refused or asked:
+                    if update.prepare(new):
+                        self.update_ready = True
+                        self.results.put(("update", new["version"]))
+                    else:
+                        refused.add(new["version"])
+                        if asked:
+                            self.results.put(("notice", "The update could not be downloaded or did not start, so nothing was changed."))
+            except Exception:
+                pass  # tried again next time
+            self.look_now.wait(NEWS_SECONDS)
+
+    def _got_new_names(self, _value):
+        self.asker.refresh()
+        self._show_links()
+
+    def _got_notice(self, text):
+        self.version_text.configure(text=text)
+        self._notify(text)
+
+    def _got_update(self, version):
+        """Install when nothing is waiting for an answer or running."""
+        if self.dialog is not None or self.waiting or self.questions or self.scanning \
+                or (not self.unlocked.is_set() and self.login_code.cget("text")):
+            self.root.after(5000, lambda: self._got_update(version))
+            return
+        if self.update_ready:
+            self.update_ready = False
+            self._notify(f"Installing version {version}. Guard restarts by itself.")
+            update.start(hidden=self.root.state() == "withdrawn")  # the new program asks this one to quit
+
+    def first_questions(self):
+        """Once, for the installed program: start with Windows?"""
+        if setup.is_installed_copy() and not self.store.data["asked_startup"]:
+            self.store.data["asked_startup"] = True
+            self.store.save()
+            if messagebox.askyesno("MalFusion Guard", "Start Guard together with Windows? It protects this PC only while it runs. "
+                                   "You can change this under Settings."):
+                setup.start_with_windows(True)
+                self.startup_switch.select()
 
     # ================================================================ layout
     def _build(self):
@@ -287,11 +407,13 @@ class App:
 
     def _show_links(self):
         on = links.blocked()
-        self.links_button.configure(text="Unblock" if on else "Block", state="normal",
+        partly = not on and links.present()
+        self.links_button.configure(text="Unblock" if on else "Update" if partly else "Block", state="normal",
                                     **({"fg_color": "transparent", "text_color": TEXT} if on else
                                        {"fg_color": ACCENT, "text_color": ON_ACCENT}))
         self.links_text.configure(text_color=GREEN if on else AMBER, text=(
-            f"Blocked: {len(links.DOMAINS)} known sites cannot be opened on this PC." if on else
+            f"Blocked: {len(links.known['loggers'])} known sites cannot be opened on this PC." if on else
+            "Blocked, but the list has new sites since then. Click Update to add them." if partly else
             "Not always blocked. Opening such a link gives its sender your IP address, rough location and device details."))
 
     def _link_passes(self, host: str) -> bool:
@@ -392,12 +514,24 @@ class App:
         self.banking = switch("banking", "Warn if a bank page is open during remote access",
                               "While a remote-access program is connected, Guard reads the titles of your browser windows to "
                               "notice bank pages. Titles stay on this PC and are not saved.")
+        self.auto_update = switch("auto_update", "Update Guard automatically",
+                                  "New versions come from MalFusion's own website and are checked before they are installed.")
+        self.startup_switch = ctk.CTkSwitch(box, text="Start Guard with Windows", font=(FONT, 13), text_color=TEXT,
+                                            progress_color=ACCENT, button_color="#ffffff", fg_color=LINE)
+        if setup.starts_with_windows():
+            self.startup_switch.select()
+        self.startup_switch.pack(anchor="w", padx=20, pady=(14, 0))
         row = ctk.CTkFrame(box, fg_color="transparent")
-        row.pack(fill="x", padx=20, pady=(14, 20))
+        row.pack(fill="x", padx=20, pady=(14, 8))
         button(row, "Save", self._save_settings, "primary", width=110).pack(side="left")
         button(row, "Forget my Allow choices", self._clear_allowed).pack(side="left", padx=10)
         self.saved = label(row, "", 13, GREEN)
         self.saved.pack(side="left")
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=(0, 20))
+        button(row, "Look for updates", self.look_now.set).pack(side="left", padx=(0, 10))
+        self.version_text = label(row, f"Version {setup.VERSION}", 12, MUTED, wraplength=380)
+        self.version_text.pack(side="left")
 
     # ================================================================ settings
     def _save_settings(self):
@@ -417,8 +551,11 @@ class App:
         self.server.delete(0, "end")
         self.server.insert(0, server)
         self.store.data.update(home=home, strict=bool(self.strict.get()), server=server,
-                               downloads=bool(self.auto_scan.get()), banking=bool(self.banking.get()))
+                               downloads=bool(self.auto_scan.get()), banking=bool(self.banking.get()),
+                               auto_update=bool(self.auto_update.get()))
         self.store.save()
+        if setup.is_program() and bool(self.startup_switch.get()) != setup.starts_with_windows():
+            setup.start_with_windows(bool(self.startup_switch.get()))
         self._look_again()
         self.saved.configure(text="Saved")
         self.root.after(2500, lambda: self.saved.configure(text=""))
@@ -481,6 +618,7 @@ class App:
                      font=(FONT, 12)).pack(pady=(0, gap))
         self.login_open = button(box, "Sign in", self._sign_in, "primary")
         self.login_open.pack(fill="x", padx=30, pady=gap)
+        self.login_other = button(box, "Use a code instead", lambda: self._sign_in(with_code=True))
         self.login_cancel = button(box, "Cancel", self._cancel_login)
         self.site_toggle = ctk.CTkButton(box, text="", command=self._toggle_site, height=26, anchor="w", font=(FONT, 12),
                                          fg_color="transparent", hover_color="#1a2438", text_color=MUTED)
@@ -526,6 +664,7 @@ class App:
         self.pair.pack_forget()
         self.login_code.configure(text="")
         self.login_open.configure(text="Sign in", state="normal", command=self._sign_in)
+        self.login_other.pack_forget()
         self.login_cancel.pack_forget()
         self.gate_server.configure(state="normal")
         self.gate_save.configure(state="normal")
@@ -579,7 +718,8 @@ class App:
         self.account_text.configure(text="Signing out...")
         self._run("signed_out", self.cloud.sign_out)
 
-    def _sign_in(self):
+    def _sign_in(self, with_code=False):
+        """The website's Allow button signs Guard in. With a code: for a browser that cannot reach Guard or on another device."""
         server = self._save_site()
         if not server:
             return
@@ -590,6 +730,30 @@ class App:
         self.login_hint.configure(text=f"Contacting {server}...", text_color=MUTED)
         self.login_open.configure(state="disabled")
         self.login_cancel.pack(fill="x", padx=30, pady=(0, 6), after=self.login_open)
+
+        def work_browser():
+            login = None
+            try:
+                login = BrowserLogin(server)
+                self.results.put(("login_page", (attempt, login.page)))
+                deadline = time.monotonic() + 600
+                while not login.done.wait(0.5):
+                    if attempt != self.login_id:
+                        return
+                    if time.monotonic() > deadline:
+                        raise CloudError("The sign-in was not finished within 10 minutes. Try again.")
+                if attempt != self.login_id:
+                    return
+                self.cloud.finish(login)
+                login.close(True)
+                self.results.put(("login_done", (attempt, "")))
+            except CloudError as exc:
+                self.results.put(("login_done", (attempt, str(exc))))
+            except Exception as exc:
+                self.results.put(("login_done", (attempt, f"Sign-in failed ({type(exc).__name__}).")))
+            finally:
+                if login and not login.finished.is_set():
+                    login.close()
 
         def work():
             try:
@@ -606,7 +770,16 @@ class App:
                 self.results.put(("login_done", (attempt, str(exc))))
             except Exception as exc:
                 self.results.put(("login_done", (attempt, f"Sign-in failed ({type(exc).__name__}).")))
-        threading.Thread(target=work, daemon=True).start()
+        threading.Thread(target=work if with_code else work_browser, daemon=True).start()
+
+    def _got_login_page(self, value):
+        attempt, page = value
+        if attempt != self.login_id:
+            return
+        self.login_hint.configure(text="Click Allow on the page that opened in your browser. Guard then continues by itself.", text_color=TEXT)
+        self.login_open.configure(text="Open the browser again", state="normal", command=lambda: webbrowser.open(page))
+        self.login_other.pack(fill="x", padx=30, pady=(0, 6), after=self.login_open)
+        webbrowser.open(page)
 
     def _cancel_login(self):
         self.login_id += 1  # the worker sees the change and stops
@@ -631,8 +804,9 @@ class App:
     def _got_login_done(self, value):
         attempt, error = value
         self._show_account()  # also right when the approval arrived just as Cancel was clicked
-        if attempt == self.login_id and error:
-            self._reset_gate(error, RED)
+        if attempt == self.login_id:
+            self._reset_gate(error, RED if error else MUTED)
+            self._got_tray("show")  # come back to the front, the user is still looking at the browser
 
     # ================================================================ scans
     def _scan(self):
@@ -959,9 +1133,11 @@ class App:
         if not event.ask:
             return
         if event.kind == "address":
-            if event.ip in self.asked:
+            # One question per program, not one for each of its servers. A known malicious server always asks.
+            key = event.ip if event.level == "danger" else "program " + (event.path or event.program).lower()
+            if key in self.asked:
                 return
-            self.asked.add(event.ip)
+            self.asked.add(key)
             self.waiting.append(event)
         else:
             self.waiting.insert(0, event)  # RemoteWatch and ShareWatch report each case only once
@@ -1150,15 +1326,91 @@ class App:
 def main():
     if sys.platform != "win32":
         sys.exit("MalFusion Guard runs on Windows only.")
+    arguments = sys.argv[1:]
     # Gives Guard its own taskbar button and icon, also when it is started with python.exe.
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MalFusion.Guard")
     ctk.set_appearance_mode("dark")
+    if "--selfcheck" in arguments:  # used before an update is installed: can this program open its window?
+        root = ctk.CTk()
+        root.withdraw()
+        logo(root, 32)
+        core.geoip.country("8.8.8.8", core.GEO_TABLE)
+        root.update()
+        root.destroy()
+        sys.exit(0)
+    copy, hidden = setup.SingleCopy(), "--tray" in arguments
+    if "--quit" in arguments:
+        copy.tell("quit")
+        return
+    if "--uninstall" in arguments:
+        remove(copy)
+        return
+    if setup.is_program() and not setup.is_installed_copy() and place(copy, "--update" in arguments, hidden):
+        return
+    if not copy.claim():
+        if not hidden:
+            copy.tell("show")
+        return
     root = ctk.CTk()
-    app = App(root)
+    app = App(root, hidden)
+    copy.listen(lambda what: app.results.put(("tray", what)))
+    root.after(1500, app.first_questions)
     try:
         root.mainloop()
     finally:
         app.asker.stop()  # browsers go back to connecting directly
+        copy.release()
+
+
+def place(copy: setup.SingleCopy, updating: bool, hidden: bool) -> bool:
+    """Install this program when it is an update or the user wants it. True when the installed copy was started."""
+    installed = setup.installed_version()
+    if not updating:
+        store = core.Store()
+        if installed and setup.number(installed) >= setup.number(setup.VERSION):
+            setup.launch(setup.PROGRAM)
+            return True
+        if store.data["no_install"] and not installed:
+            return False
+        window = ctk.CTk()
+        window.withdraw()
+        yes = messagebox.askyesno("MalFusion Guard", f"Update MalFusion Guard from {installed} to {setup.VERSION}?" if installed else
+                                  "Install MalFusion Guard for your Windows account? It is copied to your Programs folder, gets a "
+                                  "Start menu entry and can update itself. No administrator is needed.\n\nNo: run it from here only.")
+        window.destroy()
+        if not yes:
+            if not installed:
+                store.data["no_install"] = True
+                store.save()
+            return False
+    try:
+        if not copy.replace():
+            raise OSError("the running copy did not close")
+        setup.install()
+    except OSError:
+        copy.release()
+        if updating and setup.PROGRAM.is_file():
+            setup.launch(setup.PROGRAM, *(["--tray"] if hidden else []))  # keep protecting with the old version
+        else:
+            messagebox.showerror("MalFusion Guard", "Guard could not be installed. Close any running copy and try again.")
+        return True
+    copy.release()
+    setup.launch(setup.PROGRAM, *(["--tray"] if hidden else []))
+    return True
+
+
+def remove(copy: setup.SingleCopy):
+    window = ctk.CTk()
+    window.withdraw()
+    if not messagebox.askyesno("MalFusion Guard", "Remove MalFusion Guard from this PC? It stops protecting it."):
+        return
+    forget = messagebox.askyesno("MalFusion Guard", "Also delete your settings and the sign-in on this PC?", default="no")
+    if links.present() and messagebox.askyesno("MalFusion Guard", "Tracking links are still blocked in Windows. Unblock them too? "
+                                               "Windows asks for administrator approval."):
+        links.change(False)
+    copy.replace()
+    setup.uninstall(forget)
+    messagebox.showinfo("MalFusion Guard", "MalFusion Guard was removed. Addresses you blocked in Windows Firewall stay blocked.")
 
 
 if __name__ == "__main__":

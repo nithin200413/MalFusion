@@ -7,11 +7,12 @@ asks for administrator approval. Guard only ever touches its own marked lines in
 from __future__ import annotations
 
 import base64
+import json
 import re
 import time
 from pathlib import Path
 
-from guard_core import SYSTEM32, run_as_admin
+from guard_core import DATA_DIR, SYSTEM32, run_as_admin
 
 HOSTS = SYSTEM32 / "drivers" / "etc" / "hosts"
 POWERSHELL = SYSTEM32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"
@@ -37,6 +38,57 @@ SHORTENERS = ("adf.ly", "bc.vc", "bit.do", "bit.ly", "bitly.com", "buff.ly", "cu
               "rebrand.ly", "s.id", "shorte.st", "shorturl.at", "soo.gd", "surl.li", "t.ly", "tiny.cc", "tinyurl.com", "tldr.ly", "v.gd")
 
 
+# What Guard uses now: the names above plus those the website added since this version was built.
+known = {"loggers": set(DOMAINS), "shorteners": set(SHORTENERS)}
+SAVED = DATA_DIR / "link_sites.json"
+MAX_CHARS = 9000  # all logger names must fit into one Windows command
+# A mistake on the website must never cut off sites that people need every day.
+NEVER = ("google.com", "youtube.com", "microsoft.com", "windows.com", "live.com", "office.com", "apple.com", "whatsapp.com", "facebook.com",
+         "instagram.com", "github.com", "vercel.app", "amazon.com", "amazon.in", "gov.in", "nic.in", "co.in", "co.uk")
+
+
+def clean(names) -> list[str]:
+    """Only plain host names: they end up in a command that runs as administrator."""
+    if not isinstance(names, list):
+        return []
+    return [n for n in names[:2000] if isinstance(n, str) and len(n) < 100
+            and re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", n) and n not in NEVER
+            and not n.replace(".", "").isdigit()]
+
+
+def add_names(info: dict, save: Path | None = SAVED) -> bool:
+    """Add the website's names. True when something is new."""
+    new = {kind: [n for n in clean(info.get(kind)) if n not in known[kind]] for kind in known}
+    room = MAX_CHARS - sum(len(n) + 1 for n in known["loggers"])
+    fitting = []
+    for name in new["loggers"]:
+        room -= len(name) + 1
+        if room < 0:
+            break
+        fitting.append(name)
+    new["loggers"] = fitting
+    if not any(new.values()):
+        return False
+    for kind, names in new.items():
+        known[kind].update(names)
+    if save:
+        try:
+            save.parent.mkdir(parents=True, exist_ok=True)
+            save.write_text(json.dumps({kind: sorted(names) for kind, names in known.items()}), encoding="utf-8")
+        except OSError:
+            pass
+    return True
+
+
+def load_names(saved: Path = SAVED):
+    try:
+        info = json.loads(saved.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(info, dict):
+        add_names(info, None)
+
+
 def blocked(hosts: Path = HOSTS) -> bool:
     """Read back from the hosts file itself. False also when an older, shorter list is in place."""
     try:
@@ -44,7 +96,7 @@ def blocked(hosts: Path = HOSTS) -> bool:
     except OSError:
         return False
     names = set(re.findall(r"^0\.0\.0\.0[ \t]+(\S+)", text, re.M))
-    return names.issuperset(DOMAINS)
+    return names.issuperset(known["loggers"])
 
 
 def present(hosts: Path = HOSTS) -> bool:
@@ -57,7 +109,7 @@ def present(hosts: Path = HOSTS) -> bool:
 def script(block: bool, hosts: Path = HOSTS) -> str:
     """Everything the administrator step needs is inside the command, so no other program can swap a file under it."""
     quoted = str(hosts).replace("'", "''")
-    names = " ".join(DOMAINS) if block else ""
+    names = " ".join(sorted(known["loggers"])) if block else ""
     return f"""$ErrorActionPreference='Stop'
 $p='{quoted}'; $e=[Text.Encoding]::GetEncoding(28591); $t=''
 if(Test-Path -LiteralPath $p){{ $t=[IO.File]::ReadAllText($p,$e); $f=Get-Item -LiteralPath $p -Force; if($f.IsReadOnly){{$f.IsReadOnly=$false}} }}
