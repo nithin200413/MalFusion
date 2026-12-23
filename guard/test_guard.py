@@ -1,14 +1,21 @@
 """python -m unittest test_guard   (never changes the firewall)"""
 import json
 import shutil
+import socket
+import socketserver
+import subprocess
 import tempfile
+import threading
 import unittest
+import winreg
 from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
 import guard_cloud as cloud
+import guard_ask as asking
 import guard_core as core
+import guard_links as links
 import guard_watch as watch
 
 Addr = namedtuple("Addr", "ip port")
@@ -40,6 +47,8 @@ class GuardTests(unittest.TestCase):
     def poll(self, conns, listed=()):
         blocklist = core.BlockList(self.dir / "b.txt")
         blocklist.addresses = set(listed)
+        store = core.Store(self.dir / "s.json")
+        store.data["home"] = "IN"
         signatures = mock.Mock(signed=mock.Mock(return_value=False))
         monitor = core.Monitor(self.store, blocklist, signatures)
         process = mock.Mock(**{"name.return_value": "x.exe", "exe.return_value": r"C:\Temp\x.exe"})
@@ -85,7 +94,7 @@ class GuardTests(unittest.TestCase):
 
     # ---------------------------------------------------------------- remote-access programs
     def remote(self, processes, conns=(), versions=(), watch=None):
-        watch = watch or core.RemoteWatch(self.store)
+        watch = watch or core.RemoteWatch(self.store, core.SessionLogs({}))
         procs = [mock.Mock(pid=pid, info={"pid": pid, "name": name, "exe": exe}) for pid, name, exe in processes]
         with mock.patch.object(core.psutil, "process_iter", return_value=procs), \
                 mock.patch.object(core.psutil, "net_connections", return_value=list(conns)), \
@@ -114,6 +123,71 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(len(self.remote(anydesk, watch=watch)[1]), 1)
         self.store.allow("allowed_programs", r"c:\x\anydesk.exe")
         self.assertFalse(self.remote(anydesk)[1][0].ask)
+
+    def session_watch(self, tool, name):
+        pattern = core.SESSION_LOGS[tool][0]
+        log = self.dir / name
+        return log, core.RemoteWatch(self.store, core.SessionLogs({tool: (pattern, [str(log)])}))
+
+    def test_only_an_incoming_session_asks(self):
+        old = "13/11/2026 5.23.31 PM|11111111|OLD|RandomPass|1.2.3.4\r\n"
+        for tool, name, exe, before, line, who in (
+                ("UltraViewer", "in.txt", "UltraViewer_Desktop.exe", old,
+                 "23/12/2026 5.00.00 PM|22222222|RAVI|RandomPass|1.2.3.4", "RAVI (UltraViewer ID 22222222)"),
+                ("AnyDesk", "ad.trace", "AnyDesk.exe", "info lsvc anynet.any_socket - Accept request from 111 (via relay).\n",
+                 "info lsvc anynet.any_socket - Accept request from 222333444 (via relay).\n", "AnyDesk ID 222333444")):
+            log, w = self.session_watch(tool, name)
+            log.write_text(before, newline="")
+            running = [(5, exe, "C:\\x\\" + exe)]
+            self.assertEqual([(e.level, e.ask) for e in self.remote(running, watch=w)[1]], [("notice", False)], tool)
+            with log.open("a", newline="") as f:
+                f.write("info app.service - Creating an IPC accept socket.\n")
+            self.assertEqual(self.remote(running, watch=w)[1], [], tool)
+            with log.open("a", newline="") as f:
+                f.write(line)
+            events = self.remote(running, watch=w)[1]
+            self.assertEqual([(e.kind, e.level, e.live, e.path) for e in events],
+                             [("remote", "danger", True, "C:\\x\\" + exe)], tool)
+            self.assertTrue(events[0].reasons[0].startswith(who), events[0].reasons)
+            self.assertEqual(self.remote(running, watch=w)[1], [], tool)
+            log.write_text(line, newline="")  # the program started a new, shorter log
+            self.assertEqual(len(self.remote(running, watch=w)[1]), 1, tool)
+            self.store.allow("allowed_programs", ("C:\\x\\" + exe).lower())
+            with log.open("a", newline="") as f:
+                f.write("\n" + line)
+            self.assertEqual([e.ask for e in self.remote(running, watch=w)[1]], [False], tool)
+
+    def test_half_written_log_line_is_read_again(self):
+        log, w = self.session_watch("AnyDesk", "ad.trace")
+        running = [(5, "AnyDesk.exe", r"C:\x\AnyDesk.exe")]
+        self.remote(running, watch=w)  # no log file yet
+        log.write_text("info - Accept requ")
+        self.assertEqual(self.remote(running, watch=w)[1], [])
+        log.write_text("info - Accept request from 222333444 (via relay).\n")
+        self.assertEqual(len(self.remote(running, watch=w)[1]), 1)
+
+    def test_renamed_tool_is_danger_even_with_a_log(self):
+        _, w = self.session_watch("AnyDesk", "ad.trace")
+        event = self.remote([(5, "invoice.exe", r"C:\x\invoice.exe")], versions=["AnyDesk"], watch=w)[1][0]
+        self.assertEqual(event.level, "danger")
+
+    def test_screen_sharing_website(self):
+        w = watch.ShareWatch(self.store)
+
+        def poll(*titles):
+            found = [(1, t, "chrome.exe", 7) for t in titles if watch.SHARING.search(t)]
+            with mock.patch.object(watch, "browser_windows", return_value=found):
+                return w.poll()
+        bar = "meet.google.com is sharing your screen."
+        self.assertEqual(poll("Meet - abc-defg-hij - Google Chrome"), [])  # only joined
+        self.assertEqual(poll("evil is sharing your screen. - Google Chrome"), [])  # a page title
+        self.assertEqual([(e.kind, e.tool, e.ask) for e in poll(bar)], [("share", "meet.google.com", True)])
+        self.assertEqual(poll(bar), [])
+        poll()
+        self.assertEqual(len(poll("https://meet.google.com is sharing a window.")), 1)
+        poll()
+        self.store.allow("allowed_programs", watch.SHARE_MARK + "meet.google.com")
+        self.assertFalse(poll(bar)[0].ask)
 
     def test_incoming_remote_desktop(self):
         def conn(port, status="ESTABLISHED"):
@@ -219,6 +293,146 @@ class WatchTests(unittest.TestCase):
 
     def test_real_startup_list_can_be_read(self):
         self.assertIsInstance(watch.quick_items(), list)
+
+    # ---------------------------------------------------------------- false alarms
+    def test_guard_does_not_warn_about_itself(self):
+        store = core.Store(self.dir / "s.json")
+        store.data["home"] = "IN"
+        signatures = mock.Mock(signed=mock.Mock(return_value=False))
+        for pid, listed, level in ((core.os.getpid(), False, "ok"), (core.os.getpid(), True, "danger"), (4321, False, "warning")):
+            process = mock.Mock(exe=mock.Mock(return_value=r"C:\Users\a\Downloads\MalFusionGuard.exe"))
+            process.name.return_value = "MalFusionGuard.exe"
+            with mock.patch.object(core.psutil, "net_connections", return_value=[Conn(Addr(US, 443), pid)]), \
+                    mock.patch.object(core.psutil, "Process", return_value=process):
+                events = core.Monitor(store, {US} if listed else set(), signatures).poll()
+            self.assertEqual([e.level for e in events], [level], (pid, listed))
+
+    def test_store_app_is_checked_by_its_package(self):
+        package = self.dir / "WindowsApps" / "WhatsApp_1"
+        package.mkdir(parents=True)
+        (package / "AppxSignature.p7x").write_bytes(b"x")
+        with mock.patch.object(core, "STORE_APPS", self.dir / "WindowsApps"):
+            self.assertEqual(core.signed_file(str(package / "sub" / "a.exe")), str(package / "AppxSignature.p7x"))
+            for path in (str(self.dir / "a.exe"), str(self.dir / "WindowsApps" / "x" / "a.exe"),
+                         str(package / ".." / ".." / "a.exe")):
+                self.assertEqual(core.signed_file(path), path)
+
+    # ---------------------------------------------------------------- tracking links
+    def test_tracking_links_in_a_copy_of_the_hosts_file(self):
+        for number, before in enumerate((b"", b"127.0.0.1 my-site # caf\xe9", b"# a\r\n10.0.0.1 nas\r\n")):
+            hosts = self.dir / f"host's{number}"
+            hosts.write_bytes(before)
+
+            def run(block):
+                subprocess.run([str(links.POWERSHELL), *links.arguments(block, hosts).split()], check=True, timeout=60)
+            run(True)
+            once = hosts.read_bytes()
+            self.assertTrue(links.blocked(hosts))
+            self.assertTrue(once.startswith(before))
+            self.assertIn(b"\r\n0.0.0.0 www.grabify.link\r\n", once)
+            run(True)
+            self.assertEqual(hosts.read_bytes(), once)  # not added twice
+            run(False)
+            self.assertFalse(links.present(hosts))
+            self.assertEqual(hosts.read_bytes().rstrip(), before.rstrip())
+
+    def test_tracking_link_names_are_plain_and_not_normal_sites(self):
+        for name in links.DOMAINS:
+            self.assertRegex(name, r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
+        self.assertEqual(len(set(links.DOMAINS)), len(links.DOMAINS))
+        self.assertFalse({"youtu.be", "discord.com", "reddit.com", "bit.ly"} & set(links.DOMAINS))
+        self.assertLess(len(links.arguments(True)), 30000)  # Windows' limit for one command
+
+    def test_only_listed_sites_go_through_guard(self):
+        for host, kind in (("unl.one", "logger"), ("www.Grabify.link", "logger"), ("bit.ly.", "shortener"), ("notbit.ly", ""),
+                           ("bit.ly.evil.com", ""), ("google.com", ""), ("link", "")):
+            self.assertEqual(asking.listed(host), kind, host)
+        self.assertIn('return "PROXY 127.0.0.1:4711"', asking.pac(4711))
+
+    def asker(self, answer=None, passes=lambda host: False):
+        """An asker whose websites are a small server on this PC. answer: True, False or None (nobody answers)."""
+        seen, asked = [], []
+
+        class Site(socketserver.BaseRequestHandler):
+            def handle(self):
+                seen.append(self.request.recv(65536))
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+        site = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+
+        def ask(question):
+            asked.append(question)
+            if answer is not None:
+                a.decide(question, answer)
+        key = r"Software\MalFusionGuardTest"
+        a = asking.LinkAsker(ask, passes, asking.ProxySetting(key),
+                             lambda address, timeout: socket.create_connection(site.server_address, timeout))
+        self.assertTrue(a.start())
+        for undo in (lambda: winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key), site.server_close, site.shutdown, a.stop):
+            self.addCleanup(undo)
+        return a, seen, asked
+
+    def send(self, a, data):
+        with socket.create_connection(("127.0.0.1", a.port), 5) as s:
+            s.sendall(data)
+            answer = b""
+            while part := s.recv(65536):
+                answer += part
+            return answer
+
+    PLAIN = b"GET http://unl.one/2aPZR.gif?a=1 HTTP/1.1\r\nHost: unl.one\r\nProxy-Connection: keep-alive\r\n\r\n"
+
+    def test_blocked_link_sends_nothing(self):
+        a, seen, asked = self.asker(False)
+        self.assertIn(b"Nothing was sent", self.send(a, self.PLAIN))
+        self.assertTrue(self.send(a, b"CONNECT unl.one:443 HTTP/1.1\r\n\r\nhello").endswith(bytes([21, 3, 3, 0, 2, 2, 49])))
+        self.assertEqual((seen, len(asked)), ([], 1))  # the browser's second try is not a second question
+        self.assertEqual((asked[0].url, asked[0].kind), ("http://unl.one/2aPZR.gif?a=1", "logger"))
+
+    def test_allowed_link_passes_unchanged(self):
+        a, seen, _ = self.asker(True)
+        self.assertTrue(self.send(a, self.PLAIN).endswith(b"hi"))
+        self.assertTrue(seen[0].startswith(b"GET /2aPZR.gif?a=1 HTTP/1.1\r\nHost: unl.one\r\nConnection: close\r\n"))
+        with socket.create_connection(("127.0.0.1", a.port), 5) as s:
+            s.sendall(b"CONNECT bit.ly:443 HTTP/1.1\r\n\r\n")
+            self.assertIn(b"200 Connection established", s.recv(1000))
+            s.sendall(b"\x16\x03 encrypted")
+            self.assertIn(b"hi", s.recv(1000))
+        self.assertEqual(seen[1], b"\x16\x03 encrypted")
+
+    def test_waits_for_the_answer_and_no_answer_means_no(self):
+        a, seen, asked = self.asker()
+        with mock.patch.object(asking, "WAIT_SECONDS", 0.5):
+            self.assertIn(b"403", self.send(a, self.PLAIN))
+        self.assertEqual(seen, [])
+        a.decide(asked[0], True)  # a late Allow counts for the reload
+        self.assertIn(b"200 OK", self.send(a, self.PLAIN))
+        self.assertEqual(len(asked), 1)
+
+    def test_guard_is_not_an_open_proxy(self):
+        a, seen, asked = self.asker(True)
+        for request in (b"CONNECT google.com:443", b"CONNECT unl.one:22", b"GET http://127.0.0.1/", b"GET http://192.168.1.1/",
+                        b"GET /other", b"nonsense"):
+            self.assertNotIn(b" 200 ", self.send(a, request + b" HTTP/1.1\r\n\r\n"), request)
+        self.assertEqual((seen, asked), ([], []))
+
+    def test_no_question_when_paused_or_always_allowed(self):
+        a, seen, asked = self.asker(False, passes=lambda host: host == "bit.ly")
+        self.assertIn(b"200 OK", self.send(a, b"GET http://bit.ly/x HTTP/1.1\r\nHost: bit.ly\r\n\r\n"))
+        self.assertEqual((len(seen), asked), (1, []))
+
+    def test_proxy_setting_is_restored_and_other_proxies_are_respected(self):
+        a, _, _ = self.asker()
+        setting = a.setting
+        self.assertTrue(setting.ours())
+        self.assertIn(b"FindProxyForURL", self.send(a, b"GET /malfusion-guard.pac HTTP/1.1\r\n\r\n"))
+        a.stop()
+        self.assertFalse(setting.ours())
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, setting.key, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, "http://proxy.company/x.pac")
+        self.assertFalse(a.start())
+        a.stop()
+        self.assertEqual(setting._read("AutoConfigURL"), "http://proxy.company/x.pac")
 
     # ---------------------------------------------------------------- bank page during remote access
     def test_bank_page_during_remote_access(self):

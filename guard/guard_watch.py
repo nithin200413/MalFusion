@@ -327,9 +327,9 @@ BANK_TITLES = re.compile(
     r"citibank|hsbc|standard chartered|dbs bank)\b", re.I)
 
 
-def browser_titles() -> list[str]:
-    """Titles of visible browser windows (the open tab only)."""
-    user32, titles = ctypes.windll.user32, []
+def browser_windows(pattern: re.Pattern | None = None) -> list[tuple[int, str, str, int]]:
+    """(window, title, program, process number) of visible browser windows; the title is that of the open tab."""
+    user32, found = ctypes.windll.user32, []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def visit(window, _extra):
@@ -338,15 +338,67 @@ def browser_titles() -> list[str]:
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
             try:
-                if psutil.Process(pid.value).name().lower() in BROWSERS:
+                name = psutil.Process(pid.value).name()
+                if name.lower() in BROWSERS:
                     text = ctypes.create_unicode_buffer(length + 1)
                     user32.GetWindowTextW(window, text, length + 1)
-                    titles.append(text.value)
+                    if pattern is None or pattern.search(text.value):
+                        found.append((window, text.value, name, pid.value))
             except (psutil.Error, OSError):
                 pass
         return True
     user32.EnumWindows(visit, 0)
-    return titles
+    return found
+
+
+def browser_titles() -> list[str]:
+    return [title for _, title, _, _ in browser_windows()]
+
+
+# ------------------------------------------------------------------ a website shows this screen (Google Meet and others)
+# Chrome, Edge and other Chromium browsers show a small bar with this title for as long as the screen is shared.
+# Normal windows end in the browser's name, so a web page cannot imitate it with its title.
+SHARING = re.compile(r"^(?:https?://)?(?P<site>\S+) is sharing (?P<what>your screen|a window)\.?$")
+SHARE_MARK = "share "  # in the list of allowed programs: "share meet.google.com"
+
+
+class ShareWatch:
+    """poll() returns an Event when a website starts to share the screen. Being in the meeting is not reported."""
+
+    def __init__(self, store):
+        self.store, self.active = store, set()
+
+    def reset(self):
+        self.active = set()
+
+    def poll(self) -> list[Event]:
+        events, current = [], set()
+        for _, title, program, pid in browser_windows(SHARING):
+            match = SHARING.search(title)
+            site = match["site"]
+            if site not in self.active and site not in current:
+                what = "your whole screen" if match["what"] == "your screen" else "one of your windows"
+                allowed = SHARE_MARK + site.lower() in self.store.data["allowed_programs"]
+                events.append(Event("", 0, program, "", pid, level="ok" if allowed else "warning", kind="share", tool=site,
+                                    reasons=[f"Others in the call or on this website can see {what}.",
+                                             "They can read passwords, OTPs and messages that appear on it."]))
+            current.add(site)
+        self.active = current
+        return events
+
+
+def stop_sharing(site: str, wait: float = 3.0) -> bool:
+    """Closing the browser's sharing bar ends the sharing; the meeting itself goes on. True when it really ended."""
+    def bars():
+        return [w for w, title, _, _ in browser_windows(SHARING) if SHARING.search(title)["site"] == site]
+    for window in bars():
+        ctypes.windll.user32.PostMessageW(wintypes.HWND(window), 0x0010, 0, 0)  # WM_CLOSE
+    deadline = time.monotonic() + wait
+    while bars():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.2)
+    return True
 
 
 class BankWatch:

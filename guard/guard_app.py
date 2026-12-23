@@ -13,11 +13,14 @@ import webbrowser
 from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from urllib.parse import quote
 
 import customtkinter as ctk
 from PIL import Image
 
+import guard_ask as asking
 import guard_core as core
+import guard_links as links
 import guard_watch as watch
 from guard_cloud import SCAN_TYPES, Cloud, CloudError, clean_server
 
@@ -70,6 +73,7 @@ class App:
         self.monitor = core.Monitor(self.store, self.blocklist, self.signatures)
         self.remote = core.RemoteWatch(self.store)
         self.new_startup, self.bank = watch.StartupWatch(self.signatures), watch.BankWatch()
+        self.sharing = watch.ShareWatch(self.store)
         self.downloads = watch.DownloadWatch(SCAN_TYPES)
         self.startup_items: dict[str, watch.StartupItem] = {}
         self.startup_state = ""  # "" | loading | ready
@@ -86,7 +90,10 @@ class App:
         self.scanning = False
         self.paused = threading.Event()
         self.unlocked = threading.Event()  # set only while signed in: nothing is watched before that
+        self.questions: dict[str, asking.Question] = {}  # event id -> the connection that waits for an answer
+        self.asker = asking.LinkAsker(lambda q: self.results.put(("question", q)), self._link_passes)
         self._build()
+        self._set_asking(self.store.data["ask_links"])
         self._show("overview")
         self._build_gate()
         self._show_account()
@@ -260,12 +267,93 @@ class App:
         self.startup.bind("<<TreeviewSelect>>", lambda _e: self._startup_selected())
 
     def _page_blocked(self, page):
+        box = card(page)
+        box.pack(fill="x", pady=(0, 12))
+        self.links_button = button(box, "Block", self._change_links, width=100)
+        self.links_button.pack(side="right", padx=(0, 16), pady=12)
+        label(box, "Tracking links (Grabify, IPLogger)", 14, bold=True).pack(anchor="w", padx=16, pady=(10, 0))
+        self.links_text = label(box, "", 12, MUTED, wraplength=400)
+        self.links_text.pack(anchor="w", padx=16)
+        self.ask_switch = ctk.CTkSwitch(box, text="Ask me before one is opened, also for short links", font=(FONT, 13), text_color=TEXT,
+                                        progress_color=ACCENT, button_color="#ffffff", fg_color=LINE, command=self._toggle_asking)
+        self.ask_switch.pack(anchor="w", padx=16, pady=(8, 12))
+        self._show_links()
         label(page, "Addresses and programs that Guard blocked in Windows Firewall.", 13, MUTED).pack(anchor="w", pady=(0, 10))
         bar = ctk.CTkFrame(page, fg_color="transparent")
         bar.pack(side="bottom", fill="x", pady=(12, 0))
         button(bar, "Unblock selected", self._unblock_selected).pack(side="left")
         frame, self.blocked = self._table(page, (("item", "Blocked", 600),))
         frame.pack(fill="both", expand=True)
+
+    def _show_links(self):
+        on = links.blocked()
+        self.links_button.configure(text="Unblock" if on else "Block", state="normal",
+                                    **({"fg_color": "transparent", "text_color": TEXT} if on else
+                                       {"fg_color": ACCENT, "text_color": ON_ACCENT}))
+        self.links_text.configure(text_color=GREEN if on else AMBER, text=(
+            f"Blocked: {len(links.DOMAINS)} known sites cannot be opened on this PC." if on else
+            "Not always blocked. Opening such a link gives its sender your IP address, rough location and device details."))
+
+    def _link_passes(self, host: str) -> bool:
+        """True: no question. Guard does not act while paused or signed out, and remembers sites that are always allowed."""
+        return self.paused.is_set() or not self.unlocked.is_set() or host in self.store.data["allowed_sites"]
+
+    def _set_asking(self, on: bool) -> bool:
+        try:
+            works = self.asker.start() if on else (self.asker.stop(), False)[1]
+        except OSError:
+            works = False
+        (self.ask_switch.select if works else self.ask_switch.deselect)()
+        return works
+
+    def _toggle_asking(self):
+        on = bool(self.ask_switch.get())
+        works = self._set_asking(on)
+        if on and not works:
+            messagebox.showwarning("MalFusion Guard", "Windows already uses another proxy, for example from your company or a VPN. "
+                                   "Guard does not change it, so it cannot ask about links here.")
+            return
+        self.store.data["ask_links"] = on
+        self.store.save()
+
+    def _got_question(self, question):
+        if links.present() and question.kind == "logger":  # the user chose to block these always
+            self.asker.decide(question, False)
+            return
+        logger = question.kind == "logger"
+        event = core.Event("", 0, question.host, "", 0, level="danger" if logger else "warning", kind="link", tool=question.host, reasons=[
+            "It is a known tracking service: it records who opens the link." if logger else
+            "It is a link shortener: it hides where the link really leads.",
+            "It would get your IP address, rough location, device and browser details.",
+            "Guard is holding the request. Nothing has been sent yet."])
+        self.questions[event.event_id] = question
+        self._add(event)
+
+    def _answer_link(self, event: core.Event, allowed: bool, safely: bool = False):
+        question = self.questions.pop(event.event_id, None)
+        if question is None:
+            return
+        late = question.done.is_set()
+        self.asker.decide(question, allowed)
+        if allowed and late:
+            messagebox.showinfo("MalFusion Guard", "The browser stopped waiting. Reload the page within 2 minutes to open the link.")
+        if safely:
+            if not question.url:
+                messagebox.showinfo("View safely", "The request was stopped. For your privacy Guard cannot read the rest of a secure link: "
+                                    "copy the link and paste it on the page that opens now.")
+            webbrowser.open(self.store.data["server"] + "/safe-view" + (f"#{quote(question.url, safe='')}" if question.url else ""))
+
+    def _change_links(self):
+        block = not links.blocked()
+        self.links_button.configure(state="disabled")
+        self.links_text.configure(text="Waiting for administrator approval...", text_color=MUTED)
+        self._run("links_changed", lambda: (block, links.change(block)))
+
+    def _got_links_changed(self, value):
+        self._show_links()
+        if not value or not value[1]:
+            messagebox.showwarning("MalFusion Guard", "Nothing was confirmed as changed. Windows needs administrator approval, and "
+                                   "some antivirus programs protect the hosts file.")
 
     def _page_settings(self, page):
         scroll = ctk.CTkScrollableFrame(page, fg_color=BG, corner_radius=0, scrollbar_button_color=LINE)
@@ -342,10 +430,11 @@ class App:
         self.counts.update(seen=0, foreign=0)
         self.monitor.reset()
         self.remote.reset()
+        self.sharing.reset()
         self.bank.reset()
 
     def _clear_allowed(self):
-        self.store.data.update(allowed_ips=[], allowed_programs=[])
+        self.store.data.update(allowed_ips=[], allowed_programs=[], allowed_sites=[])
         self.store.save()
         self._look_again()
 
@@ -380,10 +469,14 @@ class App:
         self.login_hint.pack(padx=30, pady=(2, gap))
         # Shown only while a code is waiting to be typed on the website.
         self.pair = ctk.CTkFrame(box, fg_color=BG, corner_radius=10)
-        ctk.CTkLabel(self.pair, text="Type this code in the browser window that just opened:", text_color=MUTED,
+        ctk.CTkLabel(self.pair, text="Type or paste this code in the browser window that just opened:", text_color=MUTED,
                      font=(FONT, 13), width=400).pack(padx=10, pady=(gap, 0))
-        self.login_code = ctk.CTkLabel(self.pair, text="", text_color=ACCENT, font=("Consolas", 34, "bold"))
-        self.login_code.pack(pady=2 if self.compact else 8)
+        row = ctk.CTkFrame(self.pair, fg_color="transparent")
+        row.pack(pady=2 if self.compact else 8)
+        self.login_code = ctk.CTkLabel(row, text="", text_color=ACCENT, font=("Consolas", 34, "bold"))
+        self.login_code.pack(side="left")
+        self.login_copy = button(row, "Copy", self._copy_code, width=80)
+        self.login_copy.pack(side="left", padx=(14, 0))
         ctk.CTkLabel(self.pair, text="Waiting for you to click Allow\u2026", text_color=MUTED,
                      font=(FONT, 12)).pack(pady=(0, gap))
         self.login_open = button(box, "Sign in", self._sign_in, "primary")
@@ -453,6 +546,9 @@ class App:
             self._lock()
 
     def _lock(self):
+        for question in self.questions.values():
+            self.asker.decide(question, False)
+        self.questions.clear()
         self.waiting.clear()
         self.outbox.clear()
         if self.dialog is not None:
@@ -515,6 +611,12 @@ class App:
     def _cancel_login(self):
         self.login_id += 1  # the worker sees the change and stops
         self._reset_gate()
+
+    def _copy_code(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.login_code.cget("text"))
+        self.login_copy.configure(text="Copied")
+        self.root.after(2000, lambda: self.login_copy.configure(text="Copy"))
 
     def _got_login_code(self, value):
         attempt, login = value
@@ -648,6 +750,7 @@ class App:
             if self.unlocked.is_set() and not self.paused.is_set():
                 try:
                     self.results.put(("events", self.remote.poll()))  # first: it is quick and more urgent
+                    self.results.put(("events", self.sharing.poll()))
                     if self.store.data["banking"]:
                         self.results.put(("notices", self.bank.poll(self.remote.connected)))
                     self.results.put(("events", self.monitor.poll()))
@@ -818,6 +921,14 @@ class App:
             messagebox.showwarning("MalFusion Guard", f"{event.tool} " + " and ".join(problems) + ". If someone is "
                                    "controlling this PC, disconnect it from the internet now.")
 
+    def _got_sharing_stopped(self, value):
+        event, stopped = value or (None, False)
+        if event:
+            self._record(event, "closed" if stopped else "failed")
+        if not stopped:
+            messagebox.showwarning("MalFusion Guard", "Your screen is still being shared. Click Stop sharing in the browser "
+                                   "or close the browser.")
+
     def _got_signed_out(self, message):
         self._show_account()
         if message and not self.cloud.signed_in:
@@ -834,8 +945,8 @@ class App:
     # ================================================================ events
     def _add(self, event: core.Event):
         row = self.table.insert("", 0, tags=(event.level,), values=(
-            "Remote access" if event.kind != "address" else LABELS[event.level],
-            f"{event.program} ({event.tool})" if event.kind == "remote" else event.program,
+            "Link" if event.kind == "link" else "Screen sharing" if event.kind == "share" else "Remote access" if event.kind != "address" else LABELS[event.level],
+            f"{event.program} ({event.tool})" if event.kind in ("remote", "share") else event.program,
             event.ip or "-", event.port or "-", event.country or "-", time.strftime("%H:%M:%S")))
         self.rows[row] = event
         if event.kind == "address":
@@ -853,7 +964,7 @@ class App:
             self.asked.add(event.ip)
             self.waiting.append(event)
         else:
-            self.waiting.insert(0, event)  # RemoteWatch already reports each run only once
+            self.waiting.insert(0, event)  # RemoteWatch and ShareWatch report each case only once
         self.counts["warnings"] += 1
         self._record(event, "shown")
 
@@ -863,7 +974,7 @@ class App:
                  "closed": "Closed", "closed_blocked": "Closed and blocked",
                  "removed": "In Recycle Bin", "failed": "Action failed"}
         if not self.recent.exists(event.event_id):
-            what = {"remote": "Remote access", "rdp": "Remote Desktop", "screen": "Bank page open", "download": "Download",
+            what = {"remote": "Remote access", "share": "Screen shared", "link": "Tracking link" if event.level == "danger" else "Short link", "rdp": "Remote Desktop", "screen": "Bank page open", "download": "Download",
                     "startup": "New startup"}.get(event.kind, LABELS[event.level])
             self.recent.insert("", 0, iid=event.event_id, tags=(event.level,), values=(
                 time.strftime("%H:%M"), what, event.program, names[action]))
@@ -877,11 +988,15 @@ class App:
     def _ask(self, event: core.Event):
         """The question. Closing it or pressing Escape allows it this time and changes nothing."""
         remote = event.kind in ("remote", "rdp")
-        title = {"remote": "Someone may see or control this screen", "rdp": "Someone may see or control this screen",
+        title = {"remote": "Someone is connecting to this PC" if event.live else "Someone may see or control this screen",
+                 "link": "This link collects your data" if event.level == "danger" else "This link may collect your data",
+                 "share": "Your screen is being shared", "rdp": "Someone may see or control this screen",
                  "screen": "Stop: do not use your bank now", "startup": "New program in Windows startup",
                  "download": "Dangerous download" if event.level == "danger" else "Suspicious download"}.get(
             event.kind, "Known malicious server" if event.level == "danger" else "Suspicious foreign connection")
-        headline = {"remote": f"{event.tool} is running",
+        headline = {"remote": f"Incoming {event.tool} session" if event.live else f"{event.tool} is running",
+                    "link": f"A link to {event.tool} is being opened",
+                    "share": f"{event.tool} is showing your screen to others",
                     "rdp": f"Remote Desktop connection from {event.ip} ({event.country or 'local or unknown'})",
                     "screen": f"{event.tool} is connected while a bank or payment page is open",
                     "startup": f"{event.program} will now start with Windows", "download": event.program,
@@ -889,6 +1004,9 @@ class App:
         advice = {
             "screen": "Close the bank page, then close the remote program. Never read out or type an OTP or PIN while someone "
                       "is connected. If money is missing, call your bank, and in India also 1930.",
+            "link": "Block ends the request here. View safely lets the MalFusion website open it for you, so the sender does not see "
+                    "you. If you did not click a link, a page or message tried to load it by itself: block it.",
+            "share": "If you did not mean to share, or a stranger asked you to, stop it. Stopping does not leave the meeting.",
             "startup": "If you just installed this program, this is probably normal. If not, turn it off in Windows' startup "
                        "settings and scan the file.",
             "download": "Do not open the file unless you are sure where it came from. The Recycle Bin lets you get it back.",
@@ -919,6 +1037,8 @@ class App:
         label(body, advice, 13, MUTED, wraplength=500).pack(anchor="w", pady=(0, 14))
 
         def close(action=None, record="allowed"):
+            if event.kind == "link" and action is None:  # closing the question must not let the request through
+                action, record = (lambda: self._answer_link(event, False)), "blocked"
             self.dialog = None
             win.destroy()
             if record:
@@ -929,11 +1049,20 @@ class App:
         def always():
             if event.kind == "address":
                 self.store.allow("allowed_ips", event.ip)
-            if event.kind == "remote" or event.level != "danger":
+            if event.kind == "share":
+                self.store.allow("allowed_programs", watch.SHARE_MARK + event.tool.lower())
+            elif event.kind == "remote" or event.level != "danger":
                 self.store.allow("allowed_programs", event.path.lower())
 
         # (text, style, action, recorded choice); None is recorded once the result is known
-        if event.kind == "download":
+        if event.kind == "link":
+            choices = [("Block", "danger", lambda: self._answer_link(event, False), "blocked"),
+                       ("View safely", "primary", lambda: self._answer_link(event, False, True), "blocked"),
+                       ("Allow this time", "secondary", lambda: self._answer_link(event, True), "allowed")]
+            if event.level != "danger":
+                choices.append(("Always allow", "secondary", lambda: (self.store.allow("allowed_sites", event.tool),
+                                                                      self._answer_link(event, True)), "always"))
+        elif event.kind == "download":
             choices = [("Move to Recycle Bin", "danger", lambda: self._recycle(event), None),
                        ("Open report", "secondary", lambda: self._report_again(event), None),
                        ("Keep the file", "secondary", None, "allowed")]
@@ -943,6 +1072,10 @@ class App:
         elif event.kind == "screen" and event.path:
             choices = [(f"Close {event.tool} now", "danger", lambda: self._close(event, False), None),
                        ("I trust this person", "secondary", None, "allowed")]
+        elif event.kind == "share":
+            choices = [("Stop sharing", "danger", lambda: self._stop_sharing(event), None),
+                       ("Allow this time", "secondary", None, "allowed"),
+                       ("Always allow this site", "secondary", always, "always")]
         elif event.kind == "remote":
             choices = [("Close it now", "danger", lambda: self._close(event, False), None),
                        ("Allow this time", "secondary", None, "allowed")]
@@ -984,6 +1117,9 @@ class App:
         webbrowser.open(self.report_urls[event.event_id])
         self.root.after(1500, lambda: self.waiting.insert(0, event) if self.unlocked.is_set() else None)
 
+    def _stop_sharing(self, event: core.Event):
+        self._run("sharing_stopped", lambda: (event, watch.stop_sharing(event.tool)))
+
     def _close(self, event: core.Event, block: bool):
         def work():
             try:
@@ -996,8 +1132,10 @@ class App:
     def _block_selected(self):
         for row in self.table.selection():
             event = self.rows[row]
-            if event.kind == "remote":
+            if event.kind in ("remote", "share"):
                 self.waiting.insert(0, event)
+            elif event.kind == "link":
+                messagebox.showinfo("MalFusion Guard", "Use Block next to Tracking links on the Blocked page to block these sites always.")
             elif not core.is_public(event.ip):
                 messagebox.showinfo("MalFusion Guard", "This is an address on your own network; Guard cannot block it.")
             elif messagebox.askyesno("Block address", f"Block {event.ip} (used by {event.program}) for every program on "
@@ -1016,8 +1154,11 @@ def main():
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MalFusion.Guard")
     ctk.set_appearance_mode("dark")
     root = ctk.CTk()
-    App(root)
-    root.mainloop()
+    app = App(root)
+    try:
+        root.mainloop()
+    finally:
+        app.asker.stop()  # browsers go back to connecting directly
 
 
 if __name__ == "__main__":

@@ -175,5 +175,5 @@ class Cloud:
 
     def report(self, event: Event, action: str):
         self._call("/api/v1/device/alerts", {
-            "event_id": event.event_id, "kind": event.kind, "level": event.level, "action": action,
+            "event_id": event.event_id, "kind": {"share": "remote", "link": "address"}.get(event.kind, event.kind), "level": event.level, "action": action,
             "program": event.program, "tool": event.tool, "ip": event.ip, "country": event.country})

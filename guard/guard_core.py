@@ -76,6 +76,7 @@ class Store:
         self.path = path
         self.data = {"home": "", "strict": False, "server": "https://malfusionguard.vercel.app",
                      "allowed_ips": [], "allowed_programs": [],
+                     "ask_links": True, "allowed_sites": [],
                      "downloads": False, "banking": False}  # both need the user's consent, so off at first
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))
@@ -97,6 +98,20 @@ class Store:
 
 
 # ------------------------------------------------------------------ facts about a connection
+STORE_APPS = Path(os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
+
+
+def signed_file(path: str) -> str:
+    """The file that carries the signature. Microsoft Store apps are signed as a package, often not in each program;
+    Windows protects their folder, so other programs cannot put or change files there."""
+    try:
+        package = Path(os.path.abspath(path)).relative_to(STORE_APPS).parts[0]
+    except (ValueError, IndexError):
+        return path
+    signature = STORE_APPS / package / "AppxSignature.p7x"
+    return str(signature) if signature.is_file() else path
+
+
 class Signatures:
     """Authenticode status per program, cached until the file changes. PowerShell does the checking."""
 
@@ -137,7 +152,7 @@ class Signatures:
         # The paths travel in an environment variable, so a hostile file name cannot inject commands.
         # "|" cannot occur in a file name.
         unknown = [(None, "")] * len(paths)
-        env = {**os.environ, "GUARD_FILES": "|".join(paths)}
+        env = {**os.environ, "GUARD_FILES": "|".join(map(signed_file, paths))}
         env.pop("PSModulePath", None)  # a PowerShell 7 parent would otherwise break module loading
         try:
             out = subprocess.run(
@@ -225,9 +240,10 @@ class Event:
     level: str = "ok"  # ok | notice | warning | danger
     reasons: list[str] = field(default_factory=list)
     # address | remote (a remote-access program) | rdp (incoming Remote Desktop) | screen (bank page during remote
-    # access) | download | startup
+    # access) | link (a tracking link waits for a decision) | share (a website shows this screen to others) | download | startup
     kind: str = "address"
     tool: str = ""
+    live: bool = False  # kind remote: someone is connecting now, not just "the program is running"
     event_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
     @property
@@ -302,7 +318,10 @@ class Monitor:
             listed = ip in self.blocklist
             judge(event, self.store.data["home"], self.store.data["strict"], listed,
                   self.signatures.signed(path) if path else None)
-            if ip in self.store.data["allowed_ips"] or (
+            if conn.pid == os.getpid() and not listed:  # by process, not by name: a name can be copied
+                event.level = "ok"
+                event.reasons = ["This is MalFusion Guard itself."]
+            elif ip in self.store.data["allowed_ips"] or (
                     path.lower() in self.store.data["allowed_programs"] and not listed):
                 event.level = "ok"
                 event.reasons.append("You allowed this.")
@@ -324,13 +343,78 @@ def file_version_strings(path: str) -> list[str]:
         return []
 
 
+# Programs that write a line to their own log the moment somebody connects to this PC (not for outgoing sessions).
+# product -> (pattern with the other side's id and perhaps name, log files)
+SESSION_LOGS = {
+    "AnyDesk": (re.compile(r"Accept request from (?P<id>\d+)"),
+                (r"%APPDATA%\AnyDesk\ad.trace", r"%ProgramData%\AnyDesk\ad_svc.trace")),
+    "UltraViewer": (re.compile(r"^[^|\r\n]+\|(?P<id>\d+)\|(?P<name>[^|\r\n]*)\|[^|\r\n]*\|[^|\r\n]+", re.M),
+                    (r"%APPDATA%\UltraViewer\Connection_IN_Log.txt",)),
+}
+
+
+class SessionLogs:
+    """Notices new incoming sessions in those logs. What was written before the first look is ignored."""
+
+    MAX_READ = 4 * 1024 * 1024
+
+    def __init__(self, logs=None):
+        self.logs = {tool: (pattern, [Path(os.path.expandvars(f)) for f in files])
+                     for tool, (pattern, files) in (SESSION_LOGS if logs is None else logs).items()}
+        self.offsets: dict[Path, int] = {}
+
+    def reset(self):
+        self.offsets.clear()
+
+    def covers(self, tool: str) -> bool:
+        """True when an incoming session of this program would be noticed, so that running alone needs no question."""
+        files = [f for f in self.logs.get(tool, (None, []))[1] if f.parent.is_dir()]
+        try:
+            for file in files:
+                if file.exists():
+                    file.open("rb").close()
+        except OSError:
+            return False
+        return bool(files)
+
+    def poll(self) -> dict[str, str]:
+        """product -> who is connecting"""
+        found = {}
+        for tool, (pattern, files) in self.logs.items():
+            for file in files:
+                try:
+                    size = file.stat().st_size
+                except OSError:
+                    size = 0
+                start = self.offsets.setdefault(file, size)
+                if size < start:  # the program started a new log
+                    start = self.offsets[file] = 0
+                if size == start:
+                    continue
+                try:
+                    with file.open("rb") as handle:
+                        handle.seek(max(start, size - self.MAX_READ))
+                        start, data = handle.tell(), handle.read(self.MAX_READ)
+                except OSError:
+                    continue  # tried again at the next look
+                # latin-1 keeps one character per byte, so positions in the text are positions in the file
+                matches = list(pattern.finditer(text := data.decode("latin-1")))
+                # A line that is only half written is read again next time.
+                self.offsets[file] = start + max(text.rfind("\n") + 1, matches[-1].end() if matches else 0)
+                if matches:
+                    who = matches[-1].groupdict()
+                    name = (who.get("name") or "").encode("latin-1").decode("utf-8", "replace").strip()[:60]
+                    found[tool] = f"{name} ({tool} ID {who['id']})" if name else f"{tool} ID {who['id']}"
+        return found
+
+
 class RemoteWatch:
-    """poll() returns an Event when a remote-access program starts, or someone connects by Remote Desktop.
+    """poll() returns an Event when someone connects with a remote-access program or by Remote Desktop.
 
-    A program is reported once per run: after it exits, starting it again is reported again."""
+    Programs whose incoming sessions cannot be seen are reported when they start instead, once per run."""
 
-    def __init__(self, store: Store):
-        self.store = store
+    def __init__(self, store: Store, logs: SessionLogs | None = None):
+        self.store, self.logs = store, logs or SessionLogs()
         self.products: dict[str, tuple[str, bool]] = {}  # path -> (product or '', renamed)
         self.active: set[str] = set()
         self.connected: list[Event] = []  # remote access that is on the internet right now, allowed or not
@@ -340,6 +424,7 @@ class RemoteWatch:
         with self.lock:
             self.active.clear()
             self.connected = []
+            self.logs.reset()
 
     def identify(self, name: str, path: str) -> tuple[str, bool]:
         key = (path or name).lower()
@@ -356,6 +441,8 @@ class RemoteWatch:
             tool, renamed = self.identify(name, path)
             if tool:
                 running.setdefault((path or name).lower(), (tool, renamed, name, path, []))[4].append(process.pid)
+        with self.lock:
+            sessions = self.logs.poll()
         events, current, online = [], set(), []
         for key, (tool, renamed, name, path, pids) in running.items():
             current.add(key)
@@ -371,9 +458,22 @@ class RemoteWatch:
             if renamed:
                 event.level = "danger"
                 event.reasons.append(f"The file is really {tool} but was renamed to {name}, which can be a disguise.")
+            elif self.logs.covers(tool):
+                event.level = "notice"
+                event.reasons.append("Guard warns you when somebody connects.")
             if path and path.lower() in self.store.data["allowed_programs"]:
                 event.level = "ok"
             events.append(event)
+        for tool, who in sessions.items():
+            parts = [(name, path, pids[0]) for t, _, name, path, pids in running.values() if t == tool]
+            if not parts:
+                continue
+            on_internet = [(e.program, e.path, e.pid) for e in online if e.tool == tool]
+            name, path, pid = (on_internet or parts)[0]
+            allowed = any(p.lower() in self.store.data["allowed_programs"] for _, p, _ in parts if p)
+            events.append(Event("", 0, name, path, pid, level="ok" if allowed else "danger", kind="remote", tool=tool,
+                                live=True, reasons=[f"{who} is connecting to this PC.",
+                                                    "They may see your screen and use your mouse and keyboard."]))
         for conn in connections:
             if conn.laddr and conn.laddr.port == RDP_PORT and conn.raddr and conn.status == psutil.CONN_ESTABLISHED:
                 try:
@@ -462,9 +562,9 @@ def unblock_command(target: str) -> str:
     return f'/d /c {SYSTEM32 / "netsh.exe"} advfirewall firewall delete rule name="{name}"'
 
 
-def run_as_admin(arguments: str) -> bool:
+def run_as_admin(arguments: str, program: Path = SYSTEM32 / "cmd.exe") -> bool:
     """Windows shows its own administrator prompt. False when the user declines it."""
-    return ctypes.windll.shell32.ShellExecuteW(None, "runas", str(SYSTEM32 / "cmd.exe"), arguments, None, 0) > 32
+    return ctypes.windll.shell32.ShellExecuteW(None, "runas", str(program), arguments, None, 0) > 32
 
 
 def is_blocked(target: str) -> bool:
