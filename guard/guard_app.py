@@ -430,10 +430,8 @@ class App:
         self.scan_button = button(box, "Choose file...", self._scan, "primary", width=170)
         self.scan_button.pack(anchor="w", padx=20, pady=(10, 4) if self.compact else (14, 10))
         self.scan_text = label(box, "APK, EXE, DLL or SYS, up to 100 MB.", 13, MUTED, wraplength=500)
-        self.scan_text.pack(anchor="w", padx=20)
+        self.scan_text.pack(anchor="w", padx=20, pady=(0, 10 if self.compact else 18))
         self.scan_bar = ctk.CTkProgressBar(box, progress_color=ACCENT, fg_color="#1a2438", height=8)
-        self.scan_bar.set(0)
-        self.scan_bar.pack(fill="x", padx=20, pady=(4, 10) if self.compact else (8, 20))
         label(page, "Scanned in this session (double-click opens the report)", 15, bold=True).pack(anchor="w", pady=(8, 4) if self.compact else (18, 8))
         frame, self.scans = self._table(page, (("time", "Time", 70), ("file", "File", 270), ("verdict", "Verdict", 100),
                                                ("risk", "Risk", 80)))
@@ -713,7 +711,7 @@ class App:
         self.counts["warnings"] = 0
         self._look_again()
         self.scan_text.configure(text="APK, EXE, DLL or SYS, up to 100 MB.", text_color=MUTED)
-        self.scan_bar.set(0)
+        self.scan_bar.pack_forget()
         self.side.grid_remove()
         self.body.grid_remove()
         self._reset_gate()
@@ -828,6 +826,7 @@ class App:
         self.scanning = True
         self.scan_button.configure(state="disabled")
         self.scan_bar.set(0)
+        self.scan_bar.pack(fill="x", padx=20, pady=(0, 12 if self.compact else 20))  # shown only during a scan
         self.scan_text.configure(text=f"Uploading {os.path.basename(path)}...", text_color=MUTED)
 
         def work():
@@ -842,12 +841,12 @@ class App:
 
     def _on_scan_done(self, result, error):
         self.scanning = False
+        self.scan_bar.pack_forget()
         self.scan_button.configure(state="normal")
         self._show_account()
         if not self.cloud.signed_in:
             return
         if error:
-            self.scan_bar.set(0)
             self.scan_text.configure(text=error, text_color=RED)
             return
         title, color = VERDICTS.get(result["verdict"], (result["verdict"], TEXT))
