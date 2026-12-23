@@ -55,8 +55,9 @@ themselves: replace them once by hand.
 While Guard runs, Windows is given a small rule file (PAC) that sends only the sites listed in `guard_links.py` through Guard; all
 other traffic goes direct and never passes Guard. Guard holds the connection until you decide. **Block** ends it. **View safely**
 ends it too and opens the MalFusion website's `/safe-view`, which opens the link for you, so the sender sees that server and not your
-PC. **Allow this time** passes the connection on for two minutes. HTTPS is not decrypted: Guard sees the name of the site only, so for
-secure links you paste the link on that page yourself. Switch it off on the **Blocked** page. The setting is per user, needs no
+PC. **Allow this time** passes the connection on for two minutes. HTTPS is not decrypted: Guard sees the name of the site only. For
+a secure link it therefore reads the link from the browser's address bar after your click on **View safely**, and uses it only when it
+belongs to the stopped site. If it is not there, you paste the link on that page yourself. Switch it off on the **Blocked** page. The setting is per user, needs no
 administrator and is removed when Guard closes. If another proxy is already set, Guard does not touch it and cannot ask.
 
 ## Limits

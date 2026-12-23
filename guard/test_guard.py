@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 import guard_cloud as cloud
+import guard_address as address
 import guard_ask as asking
 import guard_core as core
 import guard_install as setup
@@ -331,6 +332,20 @@ class WatchTests(unittest.TestCase):
 
     def test_real_startup_list_can_be_read(self):
         self.assertIsInstance(watch.quick_items(), list)
+
+    # ---------------------------------------------------------------- the refused link in the address bar
+    def test_refused_link_from_the_address_bar(self):
+        find = address.match
+        self.assertEqual(find(["", "Search", "unl.one/2aPZR.gif"], "unl.one"), "https://unl.one/2aPZR.gif")
+        self.assertEqual(find(["https://www.grabify.link/A?b=1#c"], "grabify.link"), "https://grabify.link/A?b=1#c")
+        self.assertEqual(find(["grabify.link/A"], "www.grabify.link"), "https://www.grabify.link/A")
+        self.assertEqual(find(["disc\u00f6rd.com/x"], "xn--discrd-zxa.com"), "https://xn--discrd-zxa.com/x")
+        for other in ("mail.example.com/unl.one/x", "unl.one.evil.com/x", "unl.one@evil.com/x", "a unl.one/x", "http://unl.one/x",
+                      "xunl.one/x", "unl.one:8443/x", "what is unl.one"):
+            self.assertEqual(find([other], "unl.one"), "", other)
+        answers = iter([["old.example/"], ["unl.one/x"]])
+        self.assertEqual(address.refused_link("unl.one", lambda: next(answers), 0), "https://unl.one/x")
+        self.assertEqual(address.refused_link("unl.one", mock.Mock(side_effect=OSError), 0), "")
 
     # ---------------------------------------------------------------- one-click sign-in
     def test_browser_brings_the_answer(self):

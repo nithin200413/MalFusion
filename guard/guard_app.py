@@ -19,6 +19,7 @@ import customtkinter as ctk
 import pystray
 from PIL import Image
 
+import guard_address as address
 import guard_ask as asking
 import guard_core as core
 import guard_install as setup
@@ -460,10 +461,17 @@ class App:
         if allowed and late:
             messagebox.showinfo("MalFusion Guard", "The browser stopped waiting. Reload the page within 2 minutes to open the link.")
         if safely:
-            if not question.url:
-                messagebox.showinfo("View safely", "The request was stopped. For your privacy Guard cannot read the rest of a secure link: "
-                                    "copy the link and paste it on the page that opens now.")
-            webbrowser.open(self.store.data["server"] + "/safe-view" + (f"#{quote(question.url, safe='')}" if question.url else ""))
+            if question.url:
+                self._got_safe_link((question.host, question.url))
+            else:  # HTTPS: only the browser knows the whole link
+                self._run("safe_link", lambda: (question.host, address.refused_link(question.host)))
+
+    def _got_safe_link(self, value):
+        host, link = value or ("", "")
+        webbrowser.open(self.store.data["server"] + "/safe-view" + (f"#{quote(link, safe='')}" if link else ""))
+        if not link:
+            messagebox.showinfo("View safely", f"The request to {host or 'the site'} was stopped, but Guard could not find the link in your "
+                                "browser. Copy the link and paste it on the page that just opened.")
 
     def _change_links(self):
         block = not links.blocked()
