@@ -45,4 +45,13 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install "psutil>=6,<8"
-      - run: python -m unittest -v test_guard
+      - name: Tests
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m unittest test_guard 2>&1 | tee tests.log
+      - name: Show what failed on the run's page
+        if: failure()
+        shell: bash
+        run: |
+          grep -aE '^(ERROR|FAIL): |^[A-Za-z_.]*(Error|Exception|Expired)\b' tests.log | head -40 | cut -c1-300 | awk 'BEGIN{printf "::error::"} {printf "%s%%0A", $0} END{print ""}'
