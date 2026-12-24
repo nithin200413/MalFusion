@@ -11,6 +11,7 @@ import subprocess
 import symtable
 import tempfile
 import threading
+import time
 import unittest
 from collections import namedtuple
 from pathlib import Path
@@ -139,6 +140,7 @@ class GuardTests(unittest.TestCase):
         log = self.dir / name
         return log, core.RemoteWatch(self.store, core.SessionLogs({tool: (pattern, [str(log)])}))
 
+    @mock.patch.object(core.RemoteWatch, "_started", staticmethod(lambda _pid: time.time() + 60))  # started after the old lines were written
     def test_only_an_incoming_session_asks(self):
         old = "13/11/2026 5.23.31 PM|11111111|OLD|RandomPass|1.2.3.4\r\n"
         for tool, name, exe, before, line, who in (
