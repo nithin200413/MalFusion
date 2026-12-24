@@ -170,7 +170,7 @@ def main():
     X, y = train[features].to_numpy(float), train["y"].to_numpy()
     folds = list(StratifiedKFold(5, shuffle=True, random_state=SEED).split(X, train["source"] + train["y"].astype(str)))
 
-    def oof(estimator):
+    def oof(estimator, X=X, y=y, folds=folds):
         return cross_val_predict(estimator, X, y, cv=folds, method="predict_proba", n_jobs=min(5, JOBS))[:, 1]
 
     # 1. choose the model on training folds, giving each source equal weight
@@ -181,10 +181,12 @@ def main():
     # 2. calibrate inside the training set, 3. pick the threshold for that calibrated model
     def calibrated():
         return CalibratedClassifierCV(candidates()[best], method="sigmoid", cv=3)
-    proba = oof(calibrated())
     grid = np.round(np.arange(0.20, 0.81, 0.01), 2)
-    threshold = float(max(grid, key=lambda t: mean_source(
-        train, proba, lambda a, b: balanced_accuracy_score(a, b >= t))))
+
+    def pick(frame, proba):
+        return float(max(grid, key=lambda t: mean_source(frame, proba, lambda a, b: balanced_accuracy_score(a, b >= t))))
+    proba = oof(calibrated())
+    threshold = pick(train, proba)
 
     # A stricter level: at most 1% false alarms on average over the sources, for a stronger score.
     strict = float(np.mean([np.quantile(proba[((train["source"] == s) & (train["y"] == 0)).to_numpy()], 0.99)
@@ -193,19 +195,24 @@ def main():
 
     # 4. score the deployable model once on the holdout
     #    (the leave-one-source-out fits of step 5 are independent, so all four run side by side)
-    jobs = [(X, y)] + [(d[features].to_numpy(float), d["y"].to_numpy())
-                       for d in (data[data["source"] != s] for s in SOURCES)]
+    others = {s: train[train["source"] != s] for s in SOURCES}
+    jobs = [(X, y)] + [(d[features].to_numpy(float), d["y"].to_numpy()) for d in others.values()]
     model, *unseen_models = Parallel(n_jobs=min(4, JOBS))(delayed(calibrated().fit)(*job) for job in jobs)
     test_proba = model.predict_proba(test[features].to_numpy(float))[:, 1]
     holdout = {"all": scores(test["y"], test_proba, threshold), **per_source(test, test_proba, threshold)}
 
     holdout_strict = {"all": scores(test["y"], test_proba, strict), **per_source(test, test_proba, strict)}
 
-    # 5. leave one source out: train on two collections, test on the third
+    # 5. leave one source out: train on the training rows of two collections, test on the whole third one. The threshold
+    #    comes from those two collections as well: the deployed one was chosen with rows of all three.
     unseen = {}
     for source, est in zip(SOURCES, unseen_models):
         target = data[data["source"] == source]
-        unseen[source] = scores(target["y"], est.predict_proba(target[features].to_numpy(float))[:, 1], threshold)
+        rest = others[source]
+        rX, ry = rest[features].to_numpy(float), rest["y"].to_numpy()
+        rfolds = list(StratifiedKFold(5, shuffle=True, random_state=SEED).split(rX, rest["source"] + rest["y"].astype(str)))
+        own = pick(rest, oof(calibrated(), rX, ry, rfolds))
+        unseen[source] = {**scores(target["y"], est.predict_proba(target[features].to_numpy(float))[:, 1], own), "threshold": own}
 
     for title, block in (("HOLDOUT", holdout), ("STRICT", holdout_strict), ("UNSEEN SOURCE", unseen)):
         for name, s in block.items():

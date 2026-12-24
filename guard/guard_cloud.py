@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from guard_core import DATA_DIR, Event
+from guard_os import windll
 
 SCAN_TYPES = (".apk", ".exe", ".dll", ".sys", ".scr", ".ocx", ".cpl", ".drv")
 
@@ -38,12 +39,12 @@ class _Blob(ctypes.Structure):
 
 def _dpapi(function: str, data: bytes) -> bytes:
     source, result = _Blob(len(data), ctypes.create_string_buffer(data, len(data))), _Blob()
-    if not getattr(ctypes.windll.crypt32, function)(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+    if not getattr(windll.crypt32, function)(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
         raise OSError("Windows could not protect the sign-in data")
     try:
         return ctypes.string_at(result.data, result.size)
     finally:
-        ctypes.windll.kernel32.LocalFree(result.data)
+        windll.kernel32.LocalFree(result.data)
 
 
 def clean_server(text: str) -> str:
@@ -212,13 +213,13 @@ class Cloud:
             pass  # still sign out here; the PC can also be removed on the website
         self.forget()
 
-    def still_valid(self) -> bool:
-        """False only when the website says this PC is signed out; being offline does not lock the app."""
+    def ended(self) -> str:
+        """The website's reason when this PC is signed out there, else ''. Being offline does not lock the app."""
         try:
             self._call("/api/v1/device/check", timeout=10)
         except CloudError as exc:
-            return exc.status != 401
-        return True
+            return str(exc) if exc.status == 401 else ""
+        return ""
 
     # -------------------------------------------------------------- results
     def scan_file(self, path: str, progress=lambda fraction: None) -> dict:

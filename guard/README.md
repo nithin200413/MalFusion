@@ -15,7 +15,7 @@ A small Windows program that watches this PC's internet connections and asks bef
 | A bank or payment page is open while remote access is connected (off until you switch it on) | Red warning, offers to close the remote program |
 | A new APK, EXE, DLL or SYS file arrives in Downloads (off until you switch it on) | Scanned; if suspicious or malware, offers to move it to the Recycle Bin |
 | A program or browser opens a known tracking link (Grabify, IPLogger) or shortened link (bit.ly) | Guard holds the request and asks: **Block**, **View safely** or **Allow this time** |
-| You click **Block** for tracking links on the Blocked page | Grabify, IPLogger and their known disguised domains cannot be opened in any browser or app on this PC |
+| You click **Block** for tracking links on the Blocked page | Grabify, IPLogger and their known disguised domains cannot be opened in any browser or app on this PC. Changes the Windows hosts file, so Windows asks for administrator approval |
 | "Ask about every foreign address" is on | Every foreign address asks |
 
 **Block address** adds Windows Firewall rules for that address, for all programs, after Windows asks for administrator
@@ -35,7 +35,8 @@ outside the Windows folder) with their signer, and marks those worth checking. G
 The website's address is fixed (`SITE` in `guard_core.py`; change it there for a local test site). Disconnect a PC on the
 website under Settings > Connected PCs. Guard needs a signed-in
 account: before that it shows only the sign-in screen and does **not** watch the PC. Once signed in it also works offline. It
-checks every 5 minutes whether the PC was disconnected on the website, and locks if so. Firewall blocks stay after signing out.
+checks every 5 minutes whether the sign-in still counts, and locks if not. A sign-in ends 30 days after it was made, when Guard did not
+run for 14 days, when your password changes, or when you disconnect the PC. Guard then shows a Windows notification, because it stops watching. Firewall blocks stay after signing out.
 
 ## Install, tray and updates
 
@@ -48,7 +49,8 @@ new version is ready, Guard asks before it restarts; if its window is closed it 
 
 Every 6 hours Guard asks the MalFusion website for new tracking-link names and a newer version. An update is installed only when it
 comes from this project's GitHub releases, has exactly the size and SHA-256 the website names, and passes a trial start. This trusts
-the website and the GitHub repository, so protect both accounts with two-step verification. Versions before 2.0.0 cannot update
+the website and the GitHub repository, and the website is deployed from that repository: whoever controls the GitHub account could send
+an update. Only a code-signing certificate would add an independent check. Protect both accounts with two-step verification. Versions before 2.0.0 cannot update
 themselves: replace them once by hand.
 
 ## Ask before opening tracking links
@@ -90,14 +92,16 @@ Country lookups are offline. The only downloads are block lists from abuse.ch (F
 the link names and updates from the MalFusion website and GitHub. If you
 sign in, files you choose to scan, new downloads if you switched that on, and each warning (program or file name, address, country, your choice) go to your MalFusion account;
 other connections are never sent. The sign-in token is encrypted for your Windows user. Browser window titles are checked
-for the screen-sharing bar, and for bank names only if you allow it and only during remote access. They are never saved or sent; a
+for the screen-sharing bar, and for bank names only if you allow it and only during remote access. They are never saved or sent. Only after you click
+**View safely** for a secure link, Guard reads the address bar and the other text fields of every open browser window (not of the web pages), for up to a few
+seconds, to find the link of the stopped site. Everything else it reads there is dropped at once; only that link goes to the website. A
 screen-sharing or remote-access warning sends the website or program name, not who connected. Settings are kept in `%LOCALAPPDATA%\MalFusionGuard`.
 
 ## Build and test
 
 ```powershell
 python -m pip install -r requirements.txt
-python -m unittest test_guard
+python -m unittest test_guard      # on Linux or macOS the tests that need Windows are skipped (guard_os.py)
 .\build.ps1                       # creates dist\MalFusionGuard.exe and updates guard_info.json for the website
 .\build.ps1 -NoInfo               # only the .exe, for trying something out
 .\build.ps1 -Thumbprint <sha1>    # also signs it with a code-signing certificate from your Windows store

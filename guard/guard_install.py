@@ -13,13 +13,13 @@ import subprocess
 import sys
 import threading
 import time
-import winreg
 from ctypes import wintypes
 from pathlib import Path
 
 from guard_core import DATA_DIR, NO_WINDOW, SYSTEM32
+from guard_os import winreg
 
-VERSION = "2.0.4"
+VERSION = "2.0.5"
 NAME = "MalFusion Guard"
 FOLDER = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Programs" / NAME
 PROGRAM = FOLDER / "MalFusionGuard.exe"

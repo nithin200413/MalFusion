@@ -18,7 +18,6 @@ import subprocess
 import sys
 import time
 import uuid
-import winreg
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +26,7 @@ import psutil
 
 import remote_tools
 from guard_core import NO_WINDOW, SYSTEM32, USER_FOLDERS, Event
+from guard_os import windll, winreg
 
 POWERSHELL = str(SYSTEM32 / "WindowsPowerShell" / "v1.0" / "powershell.exe")
 
@@ -36,10 +36,10 @@ def known_folder(folder_id: str) -> str:
     try:
         guid = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID(folder_id).bytes_le)
         found = ctypes.c_wchar_p()
-        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(found)):
+        if windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(found)):
             return ""
         path = found.value or ""
-        ctypes.windll.ole32.CoTaskMemFree(found)
+        windll.ole32.CoTaskMemFree(found)
         return path
     except (AttributeError, OSError):
         return ""
@@ -119,7 +119,7 @@ def recycle(path: str, expected: Stamp) -> bool:
     source = ctypes.create_unicode_buffer(path + "\0")  # the call wants a list ending in two zeros
     # undo + no questions + silent + no error window, but do ask before a permanent delete (no Recycle Bin there)
     operation = _FileOperation(None, 3, ctypes.cast(source, ctypes.c_void_p), None, 0x40 | 0x10 | 0x04 | 0x400 | 0x4000)
-    failed = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))
+    failed = windll.shell32.SHFileOperationW(ctypes.byref(operation))
     return not failed and not operation.aborted and not os.path.exists(path)
 
 
@@ -331,7 +331,7 @@ BANK_TITLES = re.compile(
 
 def browser_windows(pattern: re.Pattern | None = None) -> list[tuple[int, str, str, int]]:
     """(window, title, program, process number) of visible browser windows; the title is that of the open tab."""
-    user32, found = ctypes.windll.user32, []
+    user32, found = windll.user32, []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def visit(window, _extra):
@@ -394,7 +394,7 @@ def stop_sharing(site: str, wait: float = 3.0) -> bool:
     def bars():
         return [w for w, title, _, _ in browser_windows(SHARING) if SHARING.search(title)["site"] == site]
     for window in bars():
-        ctypes.windll.user32.PostMessageW(wintypes.HWND(window), 0x0010, 0, 0)  # WM_CLOSE
+        windll.user32.PostMessageW(wintypes.HWND(window), 0x0010, 0, 0)  # WM_CLOSE
     deadline = time.monotonic() + wait
     while bars():
         if time.monotonic() > deadline:

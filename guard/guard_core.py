@@ -24,6 +24,8 @@ from pathlib import Path
 
 import psutil
 
+from guard_os import windll
+
 if getattr(sys, "frozen", False):  # inside the .exe the files sit in PyInstaller's folder
     GEO_TABLE = Path(sys._MEIPASS) / "geo" / "countries.bin.gz"
 else:
@@ -66,7 +68,7 @@ def windows_country() -> str:
     """The country chosen in Windows' region settings, e.g. 'IN'."""
     try:
         buffer = ctypes.create_unicode_buffer(16)
-        ctypes.windll.kernel32.GetUserDefaultGeoName(buffer, 16)
+        windll.kernel32.GetUserDefaultGeoName(buffer, 16)
         return buffer.value.upper() if len(buffer.value) == 2 else ""
     except (AttributeError, OSError):
         return ""
@@ -336,7 +338,7 @@ class Monitor:
 def file_version_strings(path: str) -> list[str]:
     """Names in the file's version information: these survive renaming the file."""
     try:
-        api = ctypes.windll.version
+        api = windll.version
         size = api.GetFileVersionInfoSizeW(path, None)
         if not size:
             return []
@@ -631,7 +633,7 @@ def unblock_command(target: str) -> str:
 
 def run_as_admin(arguments: str, program: Path = SYSTEM32 / "cmd.exe") -> bool:
     """Windows shows its own administrator prompt. False when the user declines it."""
-    return ctypes.windll.shell32.ShellExecuteW(None, "runas", str(program), arguments, None, 0) > 32
+    return windll.shell32.ShellExecuteW(None, "runas", str(program), arguments, None, 0) > 32
 
 
 def is_blocked(target: str) -> bool:

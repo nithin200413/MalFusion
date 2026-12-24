@@ -1,4 +1,5 @@
 """python -m unittest test_guard   (never changes the firewall)"""
+import builtins
 import hashlib
 import http.client
 import io
@@ -7,10 +8,10 @@ import shutil
 import socket
 import socketserver
 import subprocess
+import symtable
 import tempfile
 import threading
 import unittest
-import winreg
 from collections import namedtuple
 from pathlib import Path
 from unittest import mock
@@ -21,11 +22,14 @@ import guard_ask as asking
 import guard_core as core
 import guard_install as setup
 import guard_links as links
+import guard_os
 import guard_update as update
 import guard_watch as watch
+from guard_os import winreg
 
 Addr = namedtuple("Addr", "ip port")
 Conn = namedtuple("Conn", "raddr pid")
+on_windows = unittest.skipUnless(guard_os.WINDOWS, "needs Windows")
 RU, US, IN = "77.88.8.8", "8.8.8.8", "49.36.1.1"
 
 
@@ -249,6 +253,7 @@ class GuardTests(unittest.TestCase):
             with self.assertRaises(cloud.CloudError):
                 cloud.clean_server(bad)
 
+    @on_windows
     def test_token_is_encrypted_on_disk(self):
         c = cloud.Cloud(self.dir / "account.bin")
         with mock.patch.object(c, "_call", return_value=(200, {"username": "alice", "token": "mfd_secret"})):
@@ -257,6 +262,49 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(cloud.Cloud(c.path).token, "mfd_secret")
         c.path.write_bytes(b"damaged")
         self.assertFalse(cloud.Cloud(c.path).signed_in)
+
+
+    def test_sign_in_that_ended_on_the_website(self):
+        c = cloud.Cloud(self.dir / "account.bin")
+        c.server, c.username, c.token = "https://example.com", "alice", "mfd_secret"
+        gone = cloud.urllib.error.HTTPError("u", 401, "", {}, io.BytesIO(b'{"error": "The sign-in ended."}'))
+        for problem, reason, signed_in in ((cloud.urllib.error.URLError("offline"), "", True), (gone, "The sign-in ended.", False)):
+            with mock.patch.object(c._opener, "open", side_effect=problem):
+                self.assertEqual(c.ended(), reason)
+            self.assertEqual(c.signed_in, signed_in)
+
+    def test_no_undefined_names(self):
+        """The window (guard_app.py) is not opened by these tests, so a missing import there would only show in the .exe."""
+        def names(table):
+            yield from (s.get_name() for s in table.get_symbols() if s.is_global() and s.is_referenced())
+            for child in table.get_children():
+                yield from names(child)
+        for file in Path(core.__file__).parent.glob("guard_*.py"):
+            table = symtable.symtable(file.read_text(encoding="utf-8"), file.name, "exec")
+            known = {s.get_name() for s in table.get_symbols() if s.is_assigned() or s.is_imported() or s.is_namespace()}
+            self.assertEqual(set(names(table)) - known - set(dir(builtins)) - {"__file__", "__name__"}, set(), file.name)
+
+    def test_registry_double_behaves_like_the_real_one(self):
+        def run(reg):
+            root, path, seen = reg.HKEY_CURRENT_USER, r"Software\MalFusionGuardTest\Double", []
+            with reg.CreateKey(root, path) as key:
+                reg.SetValueEx(key, "a", 0, reg.REG_SZ, "1")
+                reg.SetValueEx(key, "b", 0, reg.REG_DWORD, 2)
+            with reg.OpenKey(root, path.upper(), 0, reg.KEY_READ | reg.KEY_SET_VALUE) as key:
+                seen += [reg.QueryValueEx(key, "a"), reg.QueryInfoKey(key)[1], [reg.EnumValue(key, i) for i in range(2)]]
+                reg.DeleteValue(key, "a")
+                for call in (reg.QueryValueEx, reg.DeleteValue):
+                    with self.assertRaises(FileNotFoundError):
+                        call(key, "a")
+            reg.DeleteKey(root, path)
+            for call in (reg.OpenKey, reg.DeleteKey):
+                with self.assertRaises(FileNotFoundError):
+                    call(root, path)
+            return seen
+        double = run(guard_os.FakeRegistry())
+        if guard_os.WINDOWS:
+            self.addCleanup(winreg.DeleteKey, winreg.HKEY_CURRENT_USER, r"Software\MalFusionGuardTest")
+            self.assertEqual(run(winreg), double)
 
 
 class WatchTests(unittest.TestCase):
@@ -289,13 +337,14 @@ class WatchTests(unittest.TestCase):
         path.write_bytes(b"scanned")
         before = watch.stamp(str(path))
         path.write_bytes(b"another file")
-        with mock.patch.object(watch.ctypes.windll.shell32, "SHFileOperationW") as remove:
+        with mock.patch.object(watch.windll.shell32, "SHFileOperationW") as remove:
             self.assertFalse(watch.recycle(str(path), before))
             self.assertFalse(watch.recycle("a.exe", before))
             remove.assert_not_called()
         self.assertTrue(path.exists())
 
     # ---------------------------------------------------------------- startup
+    @on_windows
     def test_program_in_a_command_line(self):
         folder = self.dir / "My App"
         folder.mkdir()
@@ -306,6 +355,7 @@ class WatchTests(unittest.TestCase):
         self.assertTrue(watch.program_of("rundll32.exe a.dll,Start").lower().endswith("system32\\rundll32.exe"))
         self.assertTrue(watch.program_of(r"\SystemRoot\System32\cmd.exe").lower().endswith("windows\\system32\\cmd.exe"))
 
+    @on_windows
     def test_startup_judgement(self):
         exe = self.dir / "a.exe"
         exe.write_bytes(b"MZ")
@@ -376,6 +426,7 @@ class WatchTests(unittest.TestCase):
             self.assertEqual(asked, ["grabify.org", "iplogger.org"])  # another site is another question
 
     # ---------------------------------------------------------------- one-click sign-in
+    @on_windows
     def test_browser_brings_the_answer(self):
         login = cloud.BrowserLogin("https://example.com")
         port = int(cloud.parse_qs(cloud.urlsplit(login.page).query)["port"][0])
@@ -451,6 +502,7 @@ class WatchTests(unittest.TestCase):
             self.assertFalse(update.works(self.dir / "a.exe"))
 
     # ---------------------------------------------------------------- install
+    @on_windows
     def test_single_copy(self):
         name = "MalFusionGuardTest" + str(core.os.getpid())
         first, second, heard = setup.SingleCopy(name), setup.SingleCopy(name), []
@@ -502,6 +554,7 @@ class WatchTests(unittest.TestCase):
                 self.assertEqual(core.signed_file(path), path)
 
     # ---------------------------------------------------------------- tracking links
+    @on_windows
     def test_tracking_links_in_a_copy_of_the_hosts_file(self):
         for number, before in enumerate((b"", b"127.0.0.1 my-site # caf\xe9", b"# a\r\n10.0.0.1 nas\r\n")):
             hosts = self.dir / f"host's{number}"
@@ -636,6 +689,7 @@ class WatchTests(unittest.TestCase):
         data = core.Store(self.dir / "s.json").data
         self.assertEqual((data["downloads"], data["banking"]), (False, False))
 
+    @on_windows
     def test_signature_details_of_many_files(self):
         plain = self.dir / "plain & 'quoted' (1).exe"
         plain.write_bytes(b"MZ")

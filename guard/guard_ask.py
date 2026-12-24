@@ -15,10 +15,10 @@ import socket
 import socketserver
 import threading
 import time
-import winreg
 from urllib.parse import urlsplit
 
 from guard_links import known
+from guard_os import windll, winreg
 
 PAC_NAME = "/malfusion-guard.pac"
 SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
@@ -94,7 +94,7 @@ class ProxySetting:
     def _announce(self):
         if self.key == SETTINGS:
             for option in (39, 37):  # INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH
-                ctypes.windll.wininet.InternetSetOptionW(None, option, None, 0)
+                windll.wininet.InternetSetOptionW(None, option, None, 0)
 
 
 # ------------------------------------------------------------------ the question and the connection

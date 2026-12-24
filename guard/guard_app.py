@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import os
 import queue
 import subprocess
@@ -27,6 +26,7 @@ import guard_links as links
 import guard_update as update
 import guard_watch as watch
 from guard_cloud import SCAN_TYPES, BrowserLogin, Cloud, CloudError
+from guard_os import windll
 
 POLL_SECONDS = 2
 MAX_SCAN_BYTES = 100 * 1024 * 1024
@@ -993,8 +993,9 @@ class App:
                 continue
             if time.monotonic() >= next_check:
                 next_check = time.monotonic() + CHECK_SECONDS
-                if not self.cloud.still_valid():
-                    self.results.put(("signed_out", "This PC was disconnected on the website. Sign in again."))
+                reason = self.cloud.ended()
+                if reason:
+                    self.results.put(("signed_out", reason))
                     continue
             if not self.outbox:
                 continue
@@ -1003,7 +1004,7 @@ class App:
                 self.cloud.report(*item)
             except CloudError as exc:
                 if exc.status == 401:
-                    self.results.put(("signed_out", "This PC was disconnected on the website. Sign in again."))
+                    self.results.put(("signed_out", str(exc)))
                     continue
                 if exc.status in (0, 429) or exc.status >= 500:
                     time.sleep(30)  # offline: keep it and try again
@@ -1115,7 +1116,9 @@ class App:
     def _got_signed_out(self, message):
         self._show_account()
         if message and not self.cloud.signed_in:
-            self._reset_gate(message, AMBER)
+            self._reset_gate(f"{message} Your PC is not being watched until you do.", AMBER)
+            if self.tray:  # the window may be closed: without this nobody notices that the protection stopped
+                self._notify("You are signed out and this PC is no longer watched. Open Guard and sign in again.")
 
     def _got_scan_progress(self, fraction):
         self.scan_bar.set(fraction)
@@ -1337,7 +1340,7 @@ def main():
         sys.exit("MalFusion Guard runs on Windows only.")
     arguments = sys.argv[1:]
     # Gives Guard its own taskbar button and icon, also when it is started with python.exe.
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MalFusion.Guard")
+    windll.shell32.SetCurrentProcessExplicitAppUserModelID("MalFusion.Guard")
     ctk.set_appearance_mode("dark")
     if "--selfcheck" in arguments:  # used before an update is installed: can this program open its window?
         root = ctk.CTk()
@@ -1418,6 +1421,10 @@ def remove(copy: setup.SingleCopy):
                                                "Windows asks for administrator approval."):
         links.change(False)
     copy.replace()
+    if forget:
+        account = Cloud()
+        if account.signed_in:
+            account.sign_out()  # so the PC does not stay in the list on the website
     setup.uninstall(forget)
     messagebox.showinfo("MalFusion Guard", "MalFusion Guard was removed. Addresses you blocked in Windows Firewall stay blocked.")
 
