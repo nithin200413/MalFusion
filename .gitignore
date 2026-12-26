@@ -45,6 +45,7 @@ credentials.md
 *.pkl
 # the scanner needs its trained model; without it scans silently lose the ML opinion
 !malware_detection_platform/apps/scanner/ml/model.pkl
+!malware_detection_platform/apps/scanner/ml/apk_bytes_model.pkl
 !malware_detection_platform/apps/scanner/ml/pe_model.pkl
 *.spec
 
