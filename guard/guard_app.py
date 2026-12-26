@@ -34,14 +34,18 @@ STARTUP_SECONDS = 20  # how often to look for new startup entries
 NEWS_SECONDS = 6 * 3600  # how often to look for a new version and new link sites
 CHECK_SECONDS = 300  # how often to ask the website whether this PC is still signed in
 # Same palette as the website
-BG, SIDE, CARD, LINE = "#070b14", "#0a101d", "#0e1524", "#2a3752"
-TEXT, MUTED, ACCENT, ON_ACCENT = "#e6eaf2", "#9aa6bd", "#22d3ee", "#04121a"
-RED, AMBER, BLUE, GREEN = "#f87171", "#fbbf24", "#60a5fa", "#4ade80"
+BG, SIDE, CARD, LINE = "#050707", "#080d0d", "#0a1111", "#1f3230"
+TEXT, MUTED, ACCENT, ON_ACCENT = "#f4fcfb", "#a5c0ba", "#2ee6d3", "#04201d"
+EDGE, HOVER, LIT = "#5b7a76", "#1a2928", "#14302e"  # border of a control, under the mouse, panel in teal light
+RED, AMBER, BLUE, GREEN = "#ff7b7b", "#facc15", "#60a5fa", "#4ade80"
 COLORS = {"danger": RED, "warning": AMBER, "notice": BLUE, "ok": GREEN}
 LABELS = {"danger": "Known malicious", "warning": "Suspicious", "notice": "Foreign", "ok": "OK"}
 VERDICTS = {"MALWARE": ("Malware", RED), "SUSPICIOUS": ("Suspicious", AMBER), "BENIGN": ("Clean", GREEN)}
 FONT = "Segoe UI"
-FILES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # logo.ico and logo.png, also inside the .exe
+FILES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # logo.ico, logo.png and orbitron.ttf, also inside the .exe
+HEAD = "Orbitron" if ctk.FontManager.load_font(str(FILES / "orbitron.ttf")) else FONT  # headings; only for this program
+for widget in ("CTkProgressBar", "CTkScrollbar"):
+    ctk.ThemeManager.theme[widget]["corner_radius"] = 0
 
 
 def label(parent, text="", size=13, color=TEXT, bold=False, **kw):
@@ -49,12 +53,18 @@ def label(parent, text="", size=13, color=TEXT, bold=False, **kw):
                         font=(FONT, size, "bold" if bold else "normal"), **kw)
 
 
+def heading(parent, text="", size=15, color=TEXT, **kw):
+    """Our own short titles. Names of programs and files use label(), in a font that has all letters."""
+    return ctk.CTkLabel(parent, text=text, text_color=color, anchor="w", justify="left",
+                        font=(HEAD, size, "bold" if HEAD == FONT else "normal"), **kw)
+
+
 def button(parent, text, command, kind="secondary", **kw):
-    style = {"primary": dict(fg_color=ACCENT, hover_color="#67e8f9", text_color=ON_ACCENT),
+    style = {"primary": dict(fg_color=ACCENT, hover_color="#8ff5ea", text_color=ON_ACCENT),
              "danger": dict(fg_color="#b91c1c", hover_color="#dc2626", text_color="#ffffff"),
-             "secondary": dict(fg_color="transparent", hover_color="#1a2438", text_color=TEXT, border_width=1,
-                               border_color=LINE)}[kind]
-    return ctk.CTkButton(parent, text=text, command=command, height=36, corner_radius=8, font=(FONT, 13, "bold"),
+             "secondary": dict(fg_color="transparent", hover_color=HOVER, text_color=TEXT, border_width=1,
+                               border_color=EDGE)}[kind]
+    return ctk.CTkButton(parent, text=text, command=command, height=36, corner_radius=0, font=(FONT, 13, "bold"),
                          **{**style, **kw})
 
 
@@ -63,8 +73,8 @@ def logo(parent, size):
     return ctk.CTkLabel(parent, text="", image=picture)
 
 
-def card(parent, **kw):
-    return ctk.CTkFrame(parent, fg_color=CARD, border_color=LINE, border_width=1, corner_radius=12, **kw)
+def card(parent, color=CARD, **kw):
+    return ctk.CTkFrame(parent, fg_color=color, border_color=LINE, border_width=1, corner_radius=0, **kw)
 
 
 class App:
@@ -308,13 +318,13 @@ class App:
         brand = ctk.CTkFrame(side, fg_color="transparent")
         brand.grid(row=0, column=0, sticky="w", padx=20, pady=(8 if self.compact else 22, 0))
         logo(brand, 30).pack(side="left", padx=(0, 9))
-        label(brand, "MalFusion", 20, ACCENT, True).pack(side="left")
+        heading(brand, "MalFusion", 17).pack(side="left")
         label(side, "Guard for Windows", 12, MUTED).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 4 if self.compact else 18))
         self.nav = {}
         for i, (key, title) in enumerate(self.PAGES):
-            self.nav[key] = ctk.CTkButton(side, text=title, anchor="w", height=32 if self.compact else 40,
-                                          corner_radius=8, fg_color="transparent",
-                                          hover_color="#1a2438", font=(FONT, 14), command=lambda k=key: self._show(k))
+            self.nav[key] = ctk.CTkButton(side, text="   " + title, anchor="w", height=32 if self.compact else 40,
+                                          corner_radius=0, fg_color="transparent",
+                                          hover_color=HOVER, font=(FONT, 14), command=lambda k=key: self._show(k))
             self.nav[key].grid(row=i + 2, column=0, sticky="ew", padx=12, pady=1 if self.compact else 2)
         account = ctk.CTkFrame(side, fg_color="transparent")
         account.grid(row=10, column=0, sticky="ew", padx=12, pady=8 if self.compact else 18)
@@ -331,7 +341,7 @@ class App:
         for key, title in self.PAGES:
             page = self.pages[key] = ctk.CTkFrame(body, fg_color=BG, corner_radius=0)
             page.grid(row=0, column=0, sticky="nsew")
-            label(page, title, 18 if self.compact else 24, bold=True).pack(anchor="w", pady=(0, 6 if self.compact else 14))
+            heading(page, title, 17 if self.compact else 22).pack(anchor="w", pady=(0, 6 if self.compact else 14))
             getattr(self, "_page_" + key)(page)
 
     def _style_tables(self):
@@ -340,11 +350,11 @@ class App:
         scale = ctk.ScalingTracker.get_window_scaling(self.root)  # ttk does not follow the display scale itself
         style.configure("Guard.Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT, borderwidth=0,
                         rowheight=int(32 * scale), font=(FONT, -int(13 * scale)))  # negative = pixels
-        style.configure("Guard.Treeview.Heading", background="#141d30", foreground=MUTED, borderwidth=0, relief="flat",
+        style.configure("Guard.Treeview.Heading", background="#121c1b", foreground=MUTED, borderwidth=0, relief="flat",
                         padding=8, font=(FONT, -int(12 * scale), "bold"))
         style.configure("Guard.Treeview.Cell", padding=(5, 0))  # as the headings
-        style.map("Guard.Treeview", background=[("selected", "#1e3a5f")], foreground=[("selected", "#ffffff")])
-        style.map("Guard.Treeview.Heading", background=[("active", "#1a2438")])
+        style.map("Guard.Treeview", background=[("selected", "#1f4f4b")], foreground=[("selected", "#ffffff")])
+        style.map("Guard.Treeview.Heading", background=[("active", HOVER)])
         style.layout("Guard.Treeview", [("Guard.Treeview.treearea", {"sticky": "nswe"})])
 
     def _table(self, parent, columns, **kw):
@@ -375,19 +385,19 @@ class App:
     def _show(self, key):
         self.pages[key].tkraise()
         for name, item in self.nav.items():
-            item.configure(fg_color="#14263a" if name == key else "transparent", text_color=ACCENT if name == key else TEXT)
+            item.configure(fg_color=LIT if name == key else "transparent", text_color=ACCENT if name == key else TEXT)
         if key == "startup" and not self.startup_state:
             self._load_startup()
 
     # ---------------------------------------------------------------- pages
     def _page_overview(self, page):
-        top = card(page)
+        top = card(page, LIT)
         top.pack(fill="x")
         self.dot = ctk.CTkFrame(top, width=14, height=14, corner_radius=7, fg_color=GREEN)  # a drawn dot sits exactly in the middle
         self.dot.pack(side="left", padx=(20, 14), pady=12 if self.compact else 26)
         texts = ctk.CTkFrame(top, fg_color="transparent")
         texts.pack(side="left", fill="x", expand=True, pady=6 if self.compact else 16)
-        self.headline = label(texts, "Starting...", 18, bold=True)
+        self.headline = heading(texts, "Starting...", 17)
         self.headline.pack(anchor="w")
         self.status = label(texts, "Reading the list of malicious servers.", 13, MUTED, wraplength=440)
         self.status.pack(anchor="w")
@@ -400,13 +410,13 @@ class App:
         for i, (key, title) in enumerate((("seen", "Connections seen"), ("foreign", "Foreign"),
                                           ("warnings", "Warnings"), ("blocked", "Blocked"))):
             row.grid_columnconfigure(i, weight=1, uniform="tile")
-            tile = card(row)
+            tile = card(row, LIT)
             tile.grid(row=0, column=i, sticky="ew", padx=((0, 6), (2, 4), (4, 2), (6, 0))[i])  # equal widths, 8 apart
-            self.tiles[key] = label(tile, "0", 20 if self.compact else 28, bold=True)
+            self.tiles[key] = heading(tile, "0", 19 if self.compact else 26)
             self.tiles[key].pack(anchor="w", padx=20, pady=(4 if self.compact else 12, 0))
             label(tile, title, 12, MUTED).pack(anchor="w", padx=20, pady=(0, 4 if self.compact else 12))
 
-        label(page, "Recent warnings", 15, bold=True).pack(anchor="w", pady=(0, 8))
+        heading(page, "Recent warnings", 14).pack(anchor="w", pady=(0, 8))
         frame, self.recent = self._table(page, (("time", "Time", 70), ("what", "Warning", 150), ("program", "Program", 220),
                                                 ("choice", "Your choice", 130)))
         frame.pack(fill="both", expand=True)
@@ -431,7 +441,7 @@ class App:
         self.scan_button.pack(anchor="w", padx=20, pady=(10, 4) if self.compact else (14, 10))
         self.scan_text = label(box, "APK, EXE, DLL or SYS, up to 100 MB.", 13, MUTED, wraplength=500)
         self.scan_text.pack(anchor="w", padx=20, pady=(0, 10 if self.compact else 18))
-        self.scan_bar = ctk.CTkProgressBar(box, progress_color=ACCENT, fg_color="#1a2438", height=8)
+        self.scan_bar = ctk.CTkProgressBar(box, progress_color=ACCENT, fg_color=HOVER, height=8)
         label(page, "Scanned in this session (double-click opens the report)", 15, bold=True).pack(anchor="w", pady=(8, 4) if self.compact else (18, 8))
         frame, self.scans = self._table(page, (("time", "Time", 70), ("file", "File", 270), ("verdict", "Verdict", 100),
                                                ("risk", "Risk", 80)))
@@ -463,7 +473,7 @@ class App:
         self.links_text = label(box, "", 12, MUTED, wraplength=400)
         self.links_text.pack(anchor="w", padx=20)
         self.ask_switch = ctk.CTkSwitch(box, text="Ask me before one is opened, also for short links", font=(FONT, 13), text_color=TEXT,
-                                        progress_color=ACCENT, button_color="#ffffff", fg_color=LINE, command=self._toggle_asking)
+                                        progress_color=ACCENT, button_color="#ffffff", fg_color=EDGE, command=self._toggle_asking)
         self.ask_switch.pack(anchor="w", padx=20, pady=(8, 14))
         self._show_links()
         label(page, "Addresses and programs that Guard blocked in Windows Firewall.", 13, MUTED).pack(anchor="w", pady=(0, 10))
@@ -477,8 +487,8 @@ class App:
         on = links.blocked()
         partly = not on and links.present()
         self.links_button.configure(text="Unblock" if on else "Update" if partly else "Block", state="normal",
-                                    **({"fg_color": "transparent", "text_color": TEXT} if on else
-                                       {"fg_color": ACCENT, "text_color": ON_ACCENT}))
+                                    **({"fg_color": "transparent", "hover_color": HOVER, "text_color": TEXT} if on else
+                                       {"fg_color": ACCENT, "hover_color": "#8ff5ea", "text_color": ON_ACCENT}))
         self.links_text.configure(text_color=GREEN if on else AMBER, text=(
             f"Blocked: {len(links.known['loggers'])} known sites cannot be opened on this PC." if on else
             "Blocked, but the list has new sites since then. Click Update to add them." if partly else
@@ -565,7 +575,7 @@ class App:
         def switch(on, title, hint, command):
             """Saved at once, so that a restart cannot lose it."""
             item = ctk.CTkSwitch(box, text=title, font=(FONT, 13), text_color=TEXT, progress_color=ACCENT,
-                                 button_color="#ffffff", fg_color=LINE, command=command)
+                                 button_color="#ffffff", fg_color=EDGE, command=command)
             if on:
                 item.select()
             item.pack(anchor="w", padx=20, pady=(14, 0))
@@ -652,11 +662,11 @@ class App:
         top.pack(padx=30, pady=(gap * 2, 0))
         beside = "left" if self.compact else "top"  # a low window has no room for the logo above the title
         logo(top, 36 if self.compact else 64).pack(side=beside, padx=(0, 10) if self.compact else 0)
-        label(top, "Sign in to start protecting this PC", 20, bold=True).pack(side=beside, pady=(gap, 0) if not self.compact else 0)
+        heading(top, "Sign in to start protecting this PC", 16).pack(side=beside, pady=(gap, 0) if not self.compact else 0)
         self.login_hint = ctk.CTkLabel(box, text="", text_color=MUTED, font=(FONT, 13), wraplength=400)
         self.login_hint.pack(padx=30, pady=(2, gap))
         # Shown only while a code is waiting to be typed on the website.
-        self.pair = ctk.CTkFrame(box, fg_color=BG, corner_radius=10)
+        self.pair = ctk.CTkFrame(box, fg_color=BG, corner_radius=0)
         ctk.CTkLabel(self.pair, text="Type or paste this code in the browser window that just opened:", text_color=MUTED,
                      font=(FONT, 13), width=400).pack(padx=10, pady=(gap, 0))
         row = ctk.CTkFrame(self.pair, fg_color="transparent")
@@ -1211,7 +1221,7 @@ class App:
         win.attributes("-topmost", True)
         strip = ctk.CTkFrame(win, fg_color="#7f1d1d" if event.level == "danger" else "#78350f", corner_radius=0)
         strip.pack(fill="x")
-        label(strip, "\u26a0  " + title, 17, "#ffffff", True).pack(anchor="w", padx=22, pady=14)
+        heading(strip, title, 16, "#ffffff").pack(anchor="w", padx=22, pady=14)
         body = ctk.CTkFrame(win, fg_color="transparent")
         body.pack(fill="both", padx=22, pady=18)
         label(body, headline, 15, bold=True, wraplength=500).pack(anchor="w")

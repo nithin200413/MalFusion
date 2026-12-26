@@ -209,7 +209,7 @@ class LinkAsker:
                     client.sendall(bytes([21, 3, 3, 0, 2, 2, 49]))
                 return
             return self._answer(client, "403 Forbidden", "text/html", "<!doctype html><title>Blocked</title><body style='font:18px "
-                                "Segoe UI,sans-serif;background:#070b14;color:#e6eaf2;padding:40px'><h1>Blocked by MalFusion Guard"
+                                "Segoe UI,sans-serif;background:#050707;color:#f4fcfb;padding:40px'><h1>Blocked by MalFusion Guard"
                                 "</h1><p>The link was not opened. Nothing was sent to it.</p>")
         try:
             site = self.connect((host, port), timeout=15)
