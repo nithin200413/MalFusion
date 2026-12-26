@@ -1,11 +1,13 @@
-"""Train the Windows EXE / DLL model on the public EMBER2024 dataset (Apache 2.0, github.com/FutureComputing4AI/EMBER2024).
+"""Train the two Windows EXE / DLL models on the public EMBER2024 dataset (Apache 2.0, github.com/FutureComputing4AI/EMBER2024).
 
-    python train_pe.py --download    # reads 16 training weeks, 2 test weeks and the challenge set, about 3 GB of traffic
-    python train_pe.py --data DIR    # the small tables made by --download, somewhere else
+    python train_pe.py --download       # reads 36 training weeks, 2 weeks for the limits, 6 test weeks and the challenge set
+    python train_pe.py --data DIR       # the tables made by --download, somewhere else
+    python train_pe.py --limits-only    # keep both models, only set the limits and measure again
 
-EMBER2024 holds measurements of files, not the files. Only one small row per file is kept (``pe_features.vector``, the same
-code that reads a scanned file), so the tables need about 0.4 GB in model/ember/. The model learns from files seen
-until September 2024; the last of these weeks sets the limits, and weeks from October to December 2024 only measure it.
+EMBER2024 holds measurements of files, not the files. One row per file is kept (``pe_text.vector``, the same code that reads a
+scanned file). The tables need about 6 GB in model/ember/. The first model sees the structure of a file, the second one also its
+bytes and text. They learn from files seen until August 2024; two later weeks set the limits, and weeks from October to
+December 2024 only measure. A file counts as found when either model reaches its limit.
 """
 
 import argparse
@@ -26,12 +28,18 @@ ROOT = Path(__file__).resolve().parent
 ML_DIR = ROOT / "malware_detection_platform" / "apps" / "scanner" / "ml"
 sys.path.insert(0, str(ML_DIR.parent))
 import pe_features  # noqa: E402
+import pe_text  # noqa: E402
 
 SOURCE = "https://huggingface.co/datasets/joyce8/EMBER2024/resolve/main/"
 KINDS = ("Win32", "Win64", "Dot_Net")
-TRAIN_WEEKS, LIMIT_WEEK, TEST_WEEKS = (0, 7, 13, 16, 21, 25, 28, 31, 34, 36, 38, 41, 43, 45, 48), 51, (5, 11)
-FALSE_ALARMS = {"very_high": .001, "high": .005, "medium": .02}  # allowed on clean files, separately for EXE and DLL
-IS_DLL = pe_features.FEATURES.index("coff_DLL")
+STRUCTURE_WEEKS, TEXT_WEEKS = (0, 7, 13, 16, 21, 25, 28, 31, 34, 36, 38, 41, 43, 45, 48), tuple(range(1, 48, 2))
+LIMIT_WEEKS, TEST_WEEKS = (49, 51), (1, 3, 5, 7, 9, 11)
+FALSE_ALARMS = {"very_high": .001, "high": .005, "medium": .02}  # allowed on clean files for both models together, per kind of file
+TEXT_ROWS, TEXT_FEATURES = 560_000, 420
+BASE = len(pe_features.FEATURES)
+IS_DLL, IS_DOTNET = (pe_features.FEATURES.index(name) for name in ("coff_DLL", "directory_COM_DESCRIPTOR"))
+FILE_KINDS = ("exe", "dotnet_exe", "dll")
+SETTINGS = {"min_samples_leaf": 40, "l2_regularization": 5., "early_stopping": False, "random_state": 42}
 
 
 class WebFile(io.RawIOBase):
@@ -82,7 +90,7 @@ class WebFile(io.RawIOBase):
 
 def download(folder: Path):
     folder.mkdir(parents=True, exist_ok=True)
-    jobs = [(f"{kind}_{part}", week) for part, weeks in (("test", TEST_WEEKS), ("train", (LIMIT_WEEK, *TRAIN_WEEKS))) for week in weeks for kind in KINDS]
+    jobs = [(f"{kind}_{part}", week) for part, weeks in (("test", TEST_WEEKS), ("train", sorted({*LIMIT_WEEKS, *STRUCTURE_WEEKS, *TEXT_WEEKS}))) for week in weeks for kind in KINDS]
     for name, week in jobs + [("challenge", i) for i in range(64)]:
         target = folder / f"{name}_{week:02d}.npz"
         if target.exists():
@@ -96,7 +104,7 @@ def download(folder: Path):
                 if hashes and raw["sha256"] == hashes[0]:
                     break  # the published weeks list all their files twice
                 try:
-                    row = pe_features.vector(raw)
+                    row = pe_text.vector(raw)
                 except (KeyError, TypeError, ValueError):
                     continue  # a few files could not be read by the dataset's authors
                 rows.append(row), labels.append(int(raw["label"])), hashes.append(raw["sha256"])
@@ -105,13 +113,63 @@ def download(folder: Path):
         print(target.stem, member.filename[:21], len(rows), "files", flush=True)
 
 
-def load(folder: Path, names):
+def load(folder: Path, names, columns=slice(None), share=1., rng=None):
     rows, labels = [], []
-    for name in sorted(names):
+    for name in names:
         with np.load(folder / f"{name}.npz") as table:
-            first = np.sort(np.unique(table["sha"], return_index=True)[1])
-            rows.append(table["X"][first]), labels.append(table["y"][first])
+            keep = np.sort(np.unique(table["sha"], return_index=True)[1])
+            if share < 1:
+                keep = np.sort(rng.choice(len(keep), int(len(keep) * share), replace=False))
+            rows.append(table["X"][keep][:, columns]), labels.append(table["y"][keep])
     return np.concatenate(rows), np.concatenate(labels)
+
+
+def train_structure(folder: Path):
+    rows, labels = load(folder, sorted(f"{kind}_train_{week:02d}" for kind in KINDS for week in STRUCTURE_WEEKS), slice(BASE))
+    keys = np.array([hash(row.tobytes()) for row in rows])
+    _, first, group = np.unique(keys, return_index=True, return_inverse=True)
+    share = np.bincount(group, labels) / np.bincount(group)
+    keep = np.flatnonzero(share != .5)
+    keep = keep[np.argsort(first[keep])]  # file order, because hash() differs from run to run
+    rows, labels = rows[first[keep]], (share[keep] > .5).astype(int)
+    print("structure model:", len(rows), "different files", flush=True)
+    return HistGradientBoostingClassifier(max_iter=900, learning_rate=.06, max_leaf_nodes=127, max_features=.3, **SETTINGS).fit(rows, labels), len(rows)
+
+
+def train_text(folder: Path):
+    """Choose the most useful numbers with a quick model on a sample, then learn from many more files with only those."""
+    rng, names = np.random.default_rng(1), [f"{kind}_train_{week:02d}" for kind in KINDS for week in TEXT_WEEKS]
+    total = 45_000 * len(TEXT_WEEKS)
+    rows, labels = load(folder, names, share=110_000 / total, rng=rng)
+    quick = HistGradientBoostingClassifier(max_iter=250, learning_rate=.1, max_leaf_nodes=63, max_features=.2, **SETTINGS).fit(rows, labels)
+    gain = np.zeros(len(pe_text.FEATURES))
+    for (tree,) in quick._predictors:
+        nodes = tree.nodes[tree.nodes["is_leaf"] == 0]
+        np.add.at(gain, nodes["feature_idx"], nodes["gain"])
+    columns = np.sort(np.argsort(-gain)[:TEXT_FEATURES])
+    rows, labels = load(folder, names, columns, TEXT_ROWS / total, rng)
+    print("text model:", len(rows), "files", flush=True)
+    model = HistGradientBoostingClassifier(max_iter=1000, learning_rate=.06, max_leaf_nodes=127, max_features=.3, **SETTINGS).fit(rows, labels)
+    return {"model": model, "features": [pe_text.FEATURES[i] for i in columns]}, len(rows)
+
+
+def scores_of(folder: Path, names, structure, text):
+    """(scores of both models, labels, kind of file as an index of FILE_KINDS), one table at a time to save memory"""
+    columns, found = [pe_text.FEATURES.index(name) for name in text["features"]], []
+    for name in names:
+        rows, labels = load(folder, [name])
+        dll, dotnet = rows[:, IS_DLL] > 0, rows[:, IS_DOTNET] > 0
+        found.append((np.column_stack((structure.predict_proba(rows[:, :BASE])[:, 1], text["model"].predict_proba(rows[:, columns])[:, 1])),
+                      labels, np.where(dll, 2, np.where(dotnet, 1, 0))))
+    return [np.concatenate(part) for part in zip(*found)]
+
+
+def limits_for(clean, rate):
+    """One limit per model, equally strict for both, so that together they flag this share of the clean files."""
+    ordered = -np.sort(-clean, axis=0)
+    best = np.sort(np.min([np.searchsorted(-ordered[:, i], -clean[:, i], "right") for i in (0, 1)], axis=0))
+    rank = best[max(round(rate * len(clean)), 1) - 1]
+    return {name: float(ordered[rank - 1, i]) for i, name in enumerate(("structure", "text"))}
 
 
 def report(labels, scores, limits):
@@ -131,45 +189,44 @@ def main():
     args = args.parse_args()
     if args.download:
         download(args.data)
-    start, target = time.time(), args.out / "pe_model.pkl"
+    start, paths = time.time(), (args.out / "pe_model.pkl", args.out / "pe_text_model.pkl")
     if args.limits_only:
-        model, count = pickle.loads(target.read_bytes()), json.loads((args.out / "pe_manifest.json").read_text())["train_rows"]
+        structure, text = (pickle.loads(path.read_bytes()) for path in paths)
+        counts = json.loads((args.out / "pe_manifest.json").read_text())["train_rows"]
     else:
-        rows, labels = load(args.data, [f"{kind}_train_{week:02d}" for kind in KINDS for week in TRAIN_WEEKS])
-        keys = np.array([hash(row.tobytes()) for row in rows])
-        _, first, group = np.unique(keys, return_index=True, return_inverse=True)
-        share = np.bincount(group, labels) / np.bincount(group)
-        keep = np.flatnonzero(share != .5)
-        keep = keep[np.argsort(first[keep])]  # file order, because hash() differs from run to run
-        first, labels, count = first[keep], (share[keep] > .5).astype(int), len(keep)
-        rows = rows[first]
-        print("different files:", count, flush=True)
-        model = HistGradientBoostingClassifier(max_iter=900, learning_rate=.06, max_leaf_nodes=127, min_samples_leaf=40, l2_regularization=5.,
-                                               max_features=.3, early_stopping=False, random_state=42).fit(rows, labels)
-        del rows
+        (structure, first), (text, second) = train_structure(args.data), train_text(args.data)
+        counts = {"structure": first, "text": second}
         args.out.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(pickle.dumps(model, protocol=5))
+        for path, model in zip(paths, (structure, text)):
+            path.write_bytes(pickle.dumps(model, protocol=5))
 
-    tables = {"limits": [f"{kind}_train_{LIMIT_WEEK}" for kind in KINDS], "test": [f"{kind}_test_{week:02d}" for kind in KINDS for week in TEST_WEEKS]}
-    limits, holdout = {}, {}
-    for part, names in tables.items():
-        rows, labels = load(args.data, names)
-        scores, dll = model.predict_proba(rows)[:, 1], rows[:, IS_DLL] > 0
-        for kind, which in (("exe", ~dll), ("dll", dll)):
-            if part == "limits":
-                clean = scores[which & (labels == 0)]
-                limits[kind] = {level: round(float(np.quantile(clean, 1 - rate)), 4) for level, rate in FALSE_ALARMS.items()}
-            else:
-                holdout[kind] = report(labels[which], scores[which], limits[kind])
-                print(kind, limits[kind], holdout[kind], flush=True)
-    rows, _ = load(args.data, [f"challenge_{i:02d}" for i in range(64)])
-    scores, dll = model.predict_proba(rows)[:, 1], rows[:, IS_DLL] > 0
-    hard = {level: round(100 * float((scores >= np.where(dll, limits["dll"][level], limits["exe"][level])).mean()), 2) for level in FALSE_ALARMS}
+    scores, labels, kinds = scores_of(args.data, [f"{kind}_train_{week}" for kind in KINDS for week in LIMIT_WEEKS], structure, text)
+    limits = {}
+    for i, kind in enumerate(FILE_KINDS):
+        clean = scores[(kinds == i) & (labels == 0)]
+        by_level = {level: limits_for(clean, rate) for level, rate in FALSE_ALARMS.items()}
+        limits[kind] = {model: {level: by_level[level][model] for level in FALSE_ALARMS} for model in ("structure", "text")}
+
+    def flagged(scores, kinds, level):
+        border = np.array([[limits[kind][model][level] for model in ("structure", "text")] for kind in FILE_KINDS])
+        return (scores >= border[kinds]).any(axis=1)
+
+    scores, labels, kinds = scores_of(args.data, [f"{kind}_test_{week:02d}" for kind in KINDS for week in TEST_WEEKS], structure, text)
+    holdout = {}
+    for i, kind in enumerate(FILE_KINDS):
+        bad, good = (kinds == i) & (labels == 1), (kinds == i) & (labels == 0)
+        holdout[kind] = {"clean": int(good.sum()), "malware": int(bad.sum())}
+        for level in FALSE_ALARMS:
+            hit = flagged(scores, kinds, level)
+            holdout[kind][level] = {"malware_caught": round(100 * float(hit[bad].mean()), 2), "false_alarms": round(100 * float(hit[good].mean()), 2)}
+        print(kind, holdout[kind], flush=True)
+    scores, _, kinds = scores_of(args.data, [f"challenge_{i:02d}" for i in range(64)], structure, text)
+    hard = {level: round(100 * float(flagged(scores, kinds, level).mean()), 2) for level in FALSE_ALARMS}
     print("malware most scanners missed at first:", hard)
     (args.out / "pe_manifest.json").write_text(json.dumps({
-        "name": "GradientBoosting", "source": "train_pe.py at the repository root",
-        "dataset": "EMBER2024 (Apache 2.0), files first seen from September 2023 to December 2024", "n_features": len(pe_features.FEATURES),
-        "thresholds": limits, "train_rows": int(count), "holdout": holdout, "challenge": {"malware": len(rows), "malware_caught": hard}}, indent=1))
+        "name": "Two models: structure and text", "source": "train_pe.py at the repository root",
+        "dataset": "EMBER2024 (Apache 2.0), files first seen from September 2023 to December 2024", "n_features": BASE,
+        "thresholds": limits, "train_rows": counts, "holdout": holdout, "challenge": {"malware": len(scores), "malware_caught": hard}}, indent=1))
     print("done in", round(time.time() - start), "s")
 
 

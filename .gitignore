@@ -47,6 +47,7 @@ credentials.md
 !malware_detection_platform/apps/scanner/ml/model.pkl
 !malware_detection_platform/apps/scanner/ml/apk_bytes_model.pkl
 !malware_detection_platform/apps/scanner/ml/pe_model.pkl
+!malware_detection_platform/apps/scanner/ml/pe_text_model.pkl
 *.spec
 
 # ---- Vercel ----
