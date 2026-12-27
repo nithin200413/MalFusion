@@ -9,6 +9,7 @@ import socket
 import socketserver
 import subprocess
 import symtable
+import sys
 import tempfile
 import threading
 import time
@@ -275,6 +276,12 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(c.ended(), reason)
             self.assertEqual(c.signed_in, signed_in)
 
+    def test_no_file_hides_a_library(self):
+        """Guard and its build search the scanner folder first, so a file there must not have the name of a library that Guard uses."""
+        folders = Path(core.__file__).parent, Path(core.remote_tools.__file__).parent
+        ours = {file.stem for folder in folders for file in folder.glob("*.py")}
+        self.assertEqual(ours & {*sys.stdlib_module_names, "packaging", "customtkinter", "darkdetect", "psutil", "pystray", "PIL", "six"}, set())
+
     def test_no_undefined_names(self):
         """The window (guard_app.py) is not opened by these tests, so a missing import there would only show in the .exe."""
         def names(table):
@@ -408,6 +415,13 @@ class WatchTests(unittest.TestCase):
         again = core.Store(path).data
         self.assertEqual([again[k] for k in ("home", "strict", "banking", "auto_update", "allowed_sites")], ["IN", True, True, False, ["bit.ly"]])
         self.assertNotIn("server", again)
+        self.assertIs(again["light"], False)  # the dark theme stays until it is switched
+
+    def test_light_theme_is_remembered(self):
+        store = core.Store(self.dir / "light.json")
+        store.data["light"] = True
+        store.save()
+        self.assertIs(core.Store(store.path).data["light"], True)
 
     def test_strict_question_is_not_called_suspicious(self):
         def only_foreign(**kw):
@@ -627,6 +641,12 @@ class WatchTests(unittest.TestCase):
         self.assertTrue(self.send(a, b"CONNECT unl.one:443 HTTP/1.1\r\n\r\nhello").endswith(bytes([21, 3, 3, 0, 2, 2, 49])))
         self.assertEqual((seen, len(asked)), ([], 1))  # the browser's second try is not a second question
         self.assertEqual((asked[0].url, asked[0].kind), ("http://unl.one/2aPZR.gif?a=1", "logger"))
+
+    def test_blocked_page_uses_the_theme_of_the_window(self):
+        a, _, _ = self.asker(False)
+        self.assertIn(b"background:#050707", self.send(a, self.PLAIN))
+        a.light = lambda: True
+        self.assertIn(b"background:#f3f8f7", self.send(a, self.PLAIN))
 
     def test_allowed_link_passes_unchanged(self):
         a, seen, _ = self.asker(True)

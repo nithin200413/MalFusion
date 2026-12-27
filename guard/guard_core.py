@@ -81,6 +81,7 @@ class Store:
         self.data = {"home": "", "strict": False,
                      "allowed_ips": [], "allowed_programs": [],
                      "ask_links": True, "no_install": False, "asked_startup": False, "auto_update": True, "allowed_sites": [],
+                     "light": False,  # light theme
                      "downloads": False, "banking": False}  # both need the user's consent, so off at first
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))

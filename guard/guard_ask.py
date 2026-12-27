@@ -108,8 +108,10 @@ class Question:
 class LinkAsker:
     """`ask(question)` is called from a worker thread; the window answers with decide()."""
 
-    def __init__(self, ask, passes=lambda host: False, setting: ProxySetting | None = None, connect=socket.create_connection):
+    def __init__(self, ask, passes=lambda host: False, setting: ProxySetting | None = None, connect=socket.create_connection,
+                 light=lambda: False):
         self.ask, self.passes, self.setting, self.connect = ask, passes, setting or ProxySetting(), connect
+        self.light = light  # does the window use the light theme?
         self.lock = threading.Lock()
         self.open: dict[str, Question] = {}
         self.until: dict[str, tuple[float, bool]] = {}
@@ -208,8 +210,9 @@ class LinkAsker:
                 if rest or client.recv(65536):
                     client.sendall(bytes([21, 3, 3, 0, 2, 2, 49]))
                 return
+            colors = "background:#f3f8f7;color:#071413" if self.light() else "background:#050707;color:#f4fcfb"
             return self._answer(client, "403 Forbidden", "text/html", "<!doctype html><title>Blocked</title><body style='font:18px "
-                                "Segoe UI,sans-serif;background:#050707;color:#f4fcfb;padding:40px'><h1>Blocked by MalFusion Guard"
+                                f"Segoe UI,sans-serif;{colors};padding:40px'><h1>Blocked by MalFusion Guard"
                                 "</h1><p>The link was not opened. Nothing was sent to it.</p>")
         try:
             site = self.connect((host, port), timeout=15)

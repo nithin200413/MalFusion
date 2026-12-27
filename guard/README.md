@@ -44,7 +44,7 @@ The first start offers to install Guard for your Windows account: a copy in `%LO
 entry and an entry under Installed apps, where you can remove it. No administrator is needed. **No** runs it from where it is.
 
 Closing the window keeps Guard running next to the clock; right-click the icon to quit. Under **Settings** you can let it start with
-Windows, switch automatic updates off, or choose **Look for updates**. Switches are saved at once, and an update keeps all settings. When a
+Windows, switch automatic updates off, turn on the **Light theme**, or choose **Look for updates**. Switches are saved at once, and an update keeps all settings. When a
 new version is ready, Guard asks before it restarts; if its window is closed it updates by itself.
 
 Every 6 hours Guard asks the MalFusion website for new tracking-link names and a newer version. An update is installed only when it

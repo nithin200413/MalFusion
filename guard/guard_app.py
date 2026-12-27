@@ -33,11 +33,16 @@ MAX_SCAN_BYTES = 100 * 1024 * 1024
 STARTUP_SECONDS = 20  # how often to look for new startup entries
 NEWS_SECONDS = 6 * 3600  # how often to look for a new version and new link sites
 CHECK_SECONDS = 300  # how often to ask the website whether this PC is still signed in
-# Same palette as the website
-BG, SIDE, CARD, LINE = "#050707", "#080d0d", "#0a1111", "#1f3230"
-TEXT, MUTED, ACCENT, ON_ACCENT = "#f4fcfb", "#a5c0ba", "#2ee6d3", "#04201d"
-EDGE, HOVER, LIT = "#5b7a76", "#1a2928", "#14302e"  # border of a control, under the mouse, panel in teal light
-RED, AMBER, BLUE, GREEN = "#ff7b7b", "#facc15", "#60a5fa", "#4ade80"
+# Same palette as the website, each as (light theme, dark theme)
+BG, SIDE, CARD, LINE = ("#f3f8f7", "#050707"), ("#ffffff", "#080d0d"), ("#ffffff", "#0a1111"), ("#c5d6d3", "#1f3230")
+TEXT, MUTED = ("#071413", "#f4fcfb"), ("#3f5552", "#a5c0ba")
+ACCENT, ACCENT_HOVER, ON_ACCENT = ("#0b6f66", "#2ee6d3"), ("#08564f", "#8ff5ea"), ("#ffffff", "#04201d")
+# border of a control, under the mouse, panel in teal light
+EDGE, HOVER, LIT = ("#6c8783", "#5b7a76"), ("#e3eeec", "#1a2928"), ("#dff3f0", "#14302e")
+RED, AMBER = ("#b91c1c", "#ff7b7b"), ("#854d0e", "#facc15")
+BLUE, GREEN = ("#1d4ed8", "#60a5fa"), ("#166534", "#4ade80")
+TABLE_HEAD, SELECTED = ("#e7efed", "#121c1b"), ("#b9e3dd", "#1f4f4b")
+KNOB = ("#071413", "#ffffff")  # of a switch
 COLORS = {"danger": RED, "warning": AMBER, "notice": BLUE, "ok": GREEN}
 LABELS = {"danger": "Known malicious", "warning": "Suspicious", "notice": "Foreign", "ok": "OK"}
 VERDICTS = {"MALWARE": ("Malware", RED), "SUSPICIOUS": ("Suspicious", AMBER), "BENIGN": ("Clean", GREEN)}
@@ -46,6 +51,15 @@ FILES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # logo.ico, logo.
 HEAD = "Orbitron" if ctk.FontManager.load_font(str(FILES / "orbitron.ttf")) else FONT  # headings; only for this program
 for widget in ("CTkProgressBar", "CTkScrollbar"):
     ctk.ThemeManager.theme[widget]["corner_radius"] = 0
+
+
+def shade(color):
+    """The half of a color pair that fits the theme in use. Only ttk tables need this; the other controls take the pair."""
+    return color[0 if ctk.get_appearance_mode() == "Light" else 1]
+
+
+def use_theme(light: bool):
+    ctk.set_appearance_mode("light" if light else "dark")
 
 
 def label(parent, text="", size=13, color=TEXT, bold=False, **kw):
@@ -60,7 +74,7 @@ def heading(parent, text="", size=15, color=TEXT, **kw):
 
 
 def button(parent, text, command, kind="secondary", **kw):
-    style = {"primary": dict(fg_color=ACCENT, hover_color="#8ff5ea", text_color=ON_ACCENT),
+    style = {"primary": dict(fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=ON_ACCENT),
              "danger": dict(fg_color="#b91c1c", hover_color="#dc2626", text_color="#ffffff"),
              "secondary": dict(fg_color="transparent", hover_color=HOVER, text_color=TEXT, border_width=1,
                                border_color=EDGE)}[kind]
@@ -102,6 +116,7 @@ class App:
         self.waiting: list[core.Event] = []
         self.asked: set[str] = set()
         self.rows: dict[str, core.Event] = {}
+        self.tables: list[ttk.Treeview] = []
         self.counts = {"seen": 0, "foreign": 0, "warnings": 0}
         self.dialog = None
         self.login_id = 0
@@ -109,7 +124,8 @@ class App:
         self.paused = threading.Event()
         self.unlocked = threading.Event()  # set only while signed in: nothing is watched before that
         self.questions: dict[str, asking.Question] = {}  # event id -> the connection that waits for an answer
-        self.asker = asking.LinkAsker(lambda q: self.results.put(("question", q)), self._link_passes)
+        self.asker = asking.LinkAsker(lambda q: self.results.put(("question", q)), self._link_passes,
+                                       light=lambda: self.store.data["light"])
         self._build()
         self._set_asking(self.store.data["ask_links"])
         self._show("overview")
@@ -348,14 +364,22 @@ class App:
         style = ttk.Style(self.root)
         style.theme_use("clam")
         scale = ctk.ScalingTracker.get_window_scaling(self.root)  # ttk does not follow the display scale itself
-        style.configure("Guard.Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT, borderwidth=0,
+        style.configure("Guard.Treeview", background=shade(CARD), fieldbackground=shade(CARD), foreground=shade(TEXT), borderwidth=0,
                         rowheight=int(32 * scale), font=(FONT, -int(13 * scale)))  # negative = pixels
-        style.configure("Guard.Treeview.Heading", background="#121c1b", foreground=MUTED, borderwidth=0, relief="flat",
+        style.configure("Guard.Treeview.Heading", background=shade(TABLE_HEAD), foreground=shade(MUTED), borderwidth=0, relief="flat",
                         padding=8, font=(FONT, -int(12 * scale), "bold"))
         style.configure("Guard.Treeview.Cell", padding=(5, 0))  # as the headings
-        style.map("Guard.Treeview", background=[("selected", "#1f4f4b")], foreground=[("selected", "#ffffff")])
-        style.map("Guard.Treeview.Heading", background=[("active", HOVER)])
+        style.map("Guard.Treeview", background=[("selected", shade(SELECTED))], foreground=[("selected", shade(TEXT))])
+        style.map("Guard.Treeview.Heading", background=[("active", shade(HOVER))])
         style.layout("Guard.Treeview", [("Guard.Treeview.treearea", {"sticky": "nswe"})])
+        for table in self.tables:
+            self._color_rows(table)
+
+    @staticmethod
+    def _color_rows(table):
+        for level, color in COLORS.items():
+            table.tag_configure(level, foreground=shade(color))
+        table.tag_configure("off", foreground=shade(MUTED))
 
     def _table(self, parent, columns, **kw):
         frame = card(parent)
@@ -364,10 +388,9 @@ class App:
         for key, title, width in columns:
             table.heading(key, text=title, anchor="w")
             table.column(key, width=int(width * ctk.ScalingTracker.get_window_scaling(self.root)), minwidth=50, anchor="w")
-        for level, color in COLORS.items():
-            table.tag_configure(level, foreground=color)
-        table.tag_configure("off", foreground=MUTED)
-        bar = ctk.CTkScrollbar(frame, command=table.yview, fg_color=CARD, button_color=LINE)
+        self._color_rows(table)
+        self.tables.append(table)
+        bar = ctk.CTkScrollbar(frame, command=table.yview, fg_color=CARD, button_color=LINE, button_hover_color=EDGE)
         table.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y", padx=(0, 4), pady=8)
         table.pack(fill="both", expand=True, padx=(8, 0), pady=8)
@@ -473,7 +496,7 @@ class App:
         self.links_text = label(box, "", 12, MUTED, wraplength=400)
         self.links_text.pack(anchor="w", padx=20)
         self.ask_switch = ctk.CTkSwitch(box, text="Ask me before one is opened, also for short links", font=(FONT, 13), text_color=TEXT,
-                                        progress_color=ACCENT, button_color="#ffffff", fg_color=EDGE, command=self._toggle_asking)
+                                        progress_color=ACCENT, button_color=KNOB, button_hover_color=KNOB, fg_color=EDGE, command=self._toggle_asking)
         self.ask_switch.pack(anchor="w", padx=20, pady=(8, 14))
         self._show_links()
         label(page, "Addresses and programs that Guard blocked in Windows Firewall.", 13, MUTED).pack(anchor="w", pady=(0, 10))
@@ -488,7 +511,7 @@ class App:
         partly = not on and links.present()
         self.links_button.configure(text="Unblock" if on else "Update" if partly else "Block", state="normal",
                                     **({"fg_color": "transparent", "hover_color": HOVER, "text_color": TEXT} if on else
-                                       {"fg_color": ACCENT, "hover_color": "#8ff5ea", "text_color": ON_ACCENT}))
+                                       {"fg_color": ACCENT, "hover_color": ACCENT_HOVER, "text_color": ON_ACCENT}))
         self.links_text.configure(text_color=GREEN if on else AMBER, text=(
             f"Blocked: {len(links.known['loggers'])} known sites cannot be opened on this PC." if on else
             "Blocked, but the list has new sites since then. Click Update to add them." if partly else
@@ -567,7 +590,8 @@ class App:
                                    "some antivirus programs protect the hosts file.")
 
     def _page_settings(self, page):
-        scroll = ctk.CTkScrollableFrame(page, fg_color=BG, corner_radius=0, scrollbar_button_color=LINE)
+        scroll = ctk.CTkScrollableFrame(page, fg_color=BG, corner_radius=0, scrollbar_button_color=LINE,
+                                        scrollbar_button_hover_color=EDGE)
         scroll.pack(fill="both", expand=True)
         box = card(scroll)
         box.pack(fill="x")
@@ -575,7 +599,7 @@ class App:
         def switch(on, title, hint, command):
             """Saved at once, so that a restart cannot lose it."""
             item = ctk.CTkSwitch(box, text=title, font=(FONT, 13), text_color=TEXT, progress_color=ACCENT,
-                                 button_color="#ffffff", fg_color=EDGE, command=command)
+                                 button_color=KNOB, button_hover_color=KNOB, fg_color=EDGE, command=command)
             if on:
                 item.select()
             item.pack(anchor="w", padx=20, pady=(14, 0))
@@ -594,6 +618,7 @@ class App:
                               "notice bank pages. Titles stay on this PC and are not saved.")
         self.auto_update = saved_switch("auto_update", "Update Guard automatically",
                                   "New versions come from MalFusion's own website and are checked before they are installed.")
+        self.light = saved_switch("light", "Light theme")
         self.startup_switch = switch(setup.starts_with_windows(), "Start Guard with Windows", "", self._startup_switched)
         ctk.CTkFrame(box, height=1, fg_color=LINE).pack(fill="x", padx=20, pady=(18, 0))
         row = ctk.CTkFrame(box, fg_color="transparent")
@@ -606,11 +631,15 @@ class App:
 
     # ================================================================ settings
     def _switched(self, key):
-        item = {"strict": self.strict, "downloads": self.auto_scan, "banking": self.banking, "auto_update": self.auto_update}[key]
+        item = {"strict": self.strict, "downloads": self.auto_scan, "banking": self.banking, "auto_update": self.auto_update,
+                "light": self.light}[key]
         self.store.data[key] = bool(item.get())
         self.store.save()
         if key == "strict":
             self._look_again()
+        elif key == "light":
+            use_theme(self.store.data["light"])
+            self._style_tables()
 
     def _startup_switched(self):
         if setup.is_program():
@@ -1351,7 +1380,7 @@ def main():
     arguments = sys.argv[1:]
     # Gives Guard its own taskbar button and icon, also when it is started with python.exe.
     windll.shell32.SetCurrentProcessExplicitAppUserModelID("MalFusion.Guard")
-    ctk.set_appearance_mode("dark")
+    use_theme(core.Store().data["light"])
     if "--selfcheck" in arguments:  # used before an update is installed: can this program open its window?
         root = ctk.CTk()
         root.withdraw()
