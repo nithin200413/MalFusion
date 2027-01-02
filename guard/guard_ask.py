@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import select
 import socket
 import socketserver
 import threading
@@ -25,6 +26,7 @@ SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 GRANT_SECONDS = 120  # after "Allow this time": enough for the page to load, or to reload it
 BLOCK_SECONDS = 5  # browsers try again at once after a refused connection: that is not a new click
 WAIT_SECONDS = 180
+IDLE_SECONDS = 15  # an allowed connection without traffic is closed after GRANT_SECONDS, so that the next click asks again
 ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
 
 
@@ -106,12 +108,12 @@ class Question:
 
 
 class LinkAsker:
-    """`ask(question)` is called from a worker thread; the window answers with decide()."""
+    """`ask(question)` is called from a worker thread; the window answers with decide(). `over(question)`: nobody answered in time."""
 
     def __init__(self, ask, passes=lambda host: False, setting: ProxySetting | None = None, connect=socket.create_connection,
-                 light=lambda: False):
+                 light=lambda: False, over=lambda question: None):
         self.ask, self.passes, self.setting, self.connect = ask, passes, setting or ProxySetting(), connect
-        self.light = light  # does the window use the light theme?
+        self.light, self.over = light, over  # light: does the window use the light theme?
         self.lock = threading.Lock()
         self.open: dict[str, Question] = {}
         self.until: dict[str, tuple[float, bool]] = {}
@@ -122,9 +124,7 @@ class LinkAsker:
         return self.server.server_address[1] if self.server else 0
 
     def start(self) -> bool:
-        """False when another proxy is in use."""
-        if self.setting.taken():
-            return False
+        """False when another proxy is in use now. keep() takes over as soon as that one is gone."""
         if not self.server:
             asker = self
 
@@ -141,6 +141,16 @@ class LinkAsker:
             self.server = Server(("127.0.0.1", 0), Handler)
             threading.Thread(target=self.server.serve_forever, daemon=True).start()
         return self.setting.set(self.port)
+
+    def keep(self) -> str:
+        """Called every few seconds: '' while switched off, "on", or "taken" while another proxy is in use. Other programs
+        and VPNs change or delete this setting; without looking again, Guard would silently stop asking."""
+        if not self.server:
+            return ""
+        if self.setting.taken():
+            self.setting.clear()  # only if it is ours: the other proxy must get its traffic
+            return "taken"
+        return "on" if self.setting.ours() or self.setting.set(self.port) else "taken"
 
     def refresh(self):
         """Tell the browsers that there are new names."""
@@ -181,6 +191,8 @@ class LinkAsker:
             self.ask(question)
         if not question.done.wait(WAIT_SECONDS):
             self.decide(question, False)
+            if new:
+                self.over(question)
         return bool(question.allowed)
 
     def _handle(self, client: socket.socket):
@@ -227,7 +239,12 @@ class LinkAsker:
                 kept = [line for line in lines[1:] if not line.lower().startswith(("proxy-", "connection:"))]
                 # One request per connection, so that a second one cannot slip past the question.
                 site.sendall("\r\n".join([f"{method} {path} HTTP/1.1", *kept, "Connection: close", "", ""]).encode("latin-1") + rest)
-            self._relay(client, site)
+            self._relay(client, site, lambda: self._granted(host))
+
+    def _granted(self, host: str) -> bool:
+        with self.lock:
+            until, answer = self.until.get(site(host), (0, False))
+        return answer and time.monotonic() < until or self.passes(host)
 
     @staticmethod
     def _answer(client, status: str, kind: str, text: str):
@@ -236,12 +253,22 @@ class LinkAsker:
                        "Cache-Control: no-store\r\nConnection: close\r\n\r\n".encode() + body)
 
     @staticmethod
-    def _relay(client, site):
+    def _relay(client, site, granted=lambda: True):
+        last = [time.monotonic()]  # of any traffic, in either direction
+
         def copy(source, target):
             try:
-                while data := source.recv(65536):
+                while True:
+                    if not select.select([source], [], [], 5)[0]:
+                        if time.monotonic() - last[0] >= (300 if granted() else IDLE_SECONDS):
+                            break
+                        continue
+                    data = source.recv(65536)
+                    if not data:
+                        break
+                    last[0] = time.monotonic()
                     target.sendall(data)
-            except OSError:
+            except (OSError, ValueError):  # ValueError: closed by the other direction
                 pass
             for end in (source, target):
                 try:

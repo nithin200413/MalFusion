@@ -8,7 +8,9 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import webbrowser
+import winsound
 from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -19,6 +21,7 @@ import pystray
 from PIL import Image
 
 import guard_address as address
+import guard_alerts as alerts
 import guard_ask as asking
 import guard_core as core
 import guard_install as setup
@@ -26,69 +29,20 @@ import guard_links as links
 import guard_update as update
 import guard_watch as watch
 from guard_cloud import SCAN_TYPES, BrowserLogin, Cloud, CloudError
+from guard_look import (ACCENT, ACCENT_HOVER, AMBER, BG, CARD, COLORS, EDGE, FILES, FONT, GREEN,
+                        HOVER, KNOB, LABELS, LINE, LIT, MUTED, ON_ACCENT, RED,
+                        SELECTED, SIDE, TABLE_HEAD, TEXT, VERDICTS,
+                        button, card, heading, label, logo, shade, use_theme)
 from guard_os import windll
+from guard_popup import AlertWindow, badge
 
 POLL_SECONDS = 2
+STUCK_SECONDS = 60  # a check without a result for this long is reported as not working
+LOG = core.DATA_DIR / "errors.log"
 MAX_SCAN_BYTES = 100 * 1024 * 1024
 STARTUP_SECONDS = 20  # how often to look for new startup entries
 NEWS_SECONDS = 6 * 3600  # how often to look for a new version and new link sites
 CHECK_SECONDS = 300  # how often to ask the website whether this PC is still signed in
-# Same palette as the website, each as (light theme, dark theme)
-BG, SIDE, CARD, LINE = ("#f3f8f7", "#050707"), ("#ffffff", "#080d0d"), ("#ffffff", "#0a1111"), ("#c5d6d3", "#1f3230")
-TEXT, MUTED = ("#071413", "#f4fcfb"), ("#3f5552", "#a5c0ba")
-ACCENT, ACCENT_HOVER, ON_ACCENT = ("#0b6f66", "#2ee6d3"), ("#08564f", "#8ff5ea"), ("#ffffff", "#04201d")
-# border of a control, under the mouse, panel in teal light
-EDGE, HOVER, LIT = ("#6c8783", "#5b7a76"), ("#e3eeec", "#1a2928"), ("#dff3f0", "#14302e")
-RED, AMBER = ("#b91c1c", "#ff7b7b"), ("#854d0e", "#facc15")
-BLUE, GREEN = ("#1d4ed8", "#60a5fa"), ("#166534", "#4ade80")
-TABLE_HEAD, SELECTED = ("#e7efed", "#121c1b"), ("#b9e3dd", "#1f4f4b")
-KNOB = ("#071413", "#ffffff")  # of a switch
-COLORS = {"danger": RED, "warning": AMBER, "notice": BLUE, "ok": GREEN}
-LABELS = {"danger": "Known malicious", "warning": "Suspicious", "notice": "Foreign", "ok": "OK"}
-VERDICTS = {"MALWARE": ("Malware", RED), "SUSPICIOUS": ("Suspicious", AMBER), "BENIGN": ("Clean", GREEN)}
-FONT = "Segoe UI"
-FILES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # logo.ico, logo.png and orbitron.ttf, also inside the .exe
-HEAD = "Orbitron" if ctk.FontManager.load_font(str(FILES / "orbitron.ttf")) else FONT  # headings; only for this program
-for widget in ("CTkProgressBar", "CTkScrollbar"):
-    ctk.ThemeManager.theme[widget]["corner_radius"] = 0
-
-
-def shade(color):
-    """The half of a color pair that fits the theme in use. Only ttk tables need this; the other controls take the pair."""
-    return color[0 if ctk.get_appearance_mode() == "Light" else 1]
-
-
-def use_theme(light: bool):
-    ctk.set_appearance_mode("light" if light else "dark")
-
-
-def label(parent, text="", size=13, color=TEXT, bold=False, **kw):
-    return ctk.CTkLabel(parent, text=text, text_color=color, anchor="w", justify="left",
-                        font=(FONT, size, "bold" if bold else "normal"), **kw)
-
-
-def heading(parent, text="", size=15, color=TEXT, **kw):
-    """Our own short titles. Names of programs and files use label(), in a font that has all letters."""
-    return ctk.CTkLabel(parent, text=text, text_color=color, anchor="w", justify="left",
-                        font=(HEAD, size, "bold" if HEAD == FONT else "normal"), **kw)
-
-
-def button(parent, text, command, kind="secondary", **kw):
-    style = {"primary": dict(fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=ON_ACCENT),
-             "danger": dict(fg_color="#b91c1c", hover_color="#dc2626", text_color="#ffffff"),
-             "secondary": dict(fg_color="transparent", hover_color=HOVER, text_color=TEXT, border_width=1,
-                               border_color=EDGE)}[kind]
-    return ctk.CTkButton(parent, text=text, command=command, height=36, corner_radius=0, font=(FONT, 13, "bold"),
-                         **{**style, **kw})
-
-
-def logo(parent, size):
-    picture = ctk.CTkImage(Image.open(FILES / "logo.png"), size=(size, size))
-    return ctk.CTkLabel(parent, text="", image=picture)
-
-
-def card(parent, color=CARD, **kw):
-    return ctk.CTkFrame(parent, fg_color=color, border_color=LINE, border_width=1, corner_radius=0, **kw)
 
 
 class App:
@@ -113,29 +67,42 @@ class App:
         self.stamps: dict[str, watch.Stamp] = {}  # event id -> which version of a download was scanned
         self.results: queue.Queue = queue.Queue()  # worker threads talk to the window only through this
         self.outbox: deque = deque(maxlen=500)     # (event, action) waiting to be sent to the website
-        self.waiting: list[core.Event] = []
-        self.asked: set[str] = set()
+        self.center = alerts.AlertCenter()
+        self.history: dict[str, core.Event] = {}  # event id -> event, for the overview
+        self.health: dict[str, tuple[float, str, float]] = {}  # check -> (last success, what went wrong since, seconds it may take)
+        self.toasted = self.link_state = ""
+        self.told_blocked: dict[str, float] = {}
+        self.next_tick = 0.0
         self.rows: dict[str, core.Event] = {}
         self.tables: list[ttk.Treeview] = []
         self.counts = {"seen": 0, "foreign": 0, "warnings": 0}
-        self.dialog = None
         self.login_id = 0
         self.scanning = False
         self.paused = threading.Event()
         self.unlocked = threading.Event()  # set only while signed in: nothing is watched before that
         self.questions: dict[str, asking.Question] = {}  # event id -> the connection that waits for an answer
         self.asker = asking.LinkAsker(lambda q: self.results.put(("question", q)), self._link_passes,
-                                       light=lambda: self.store.data["light"])
+                                       light=lambda: self.store.data["light"], over=lambda q: self.results.put(("unanswered", q)))
         self._build()
+        self.popup = AlertWindow(root, self._choices, self._closed, lambda e: len(self.center.more.get(e.event_id, ())))
         self._set_asking(self.store.data["ask_links"])
         self._show("overview")
         self._build_gate()
         self._show_account()
-        threading.Thread(target=self._watch, daemon=True).start()
+        # Each check has its own thread: a slow or failing one never holds up the others.
+        for name, seconds, limit, check in (
+                ("remote access", POLL_SECONDS, STUCK_SECONDS, self._check_remote), ("screen sharing", 1, STUCK_SECONDS, self._check_sharing),
+                ("connections", 1, STUCK_SECONDS, lambda: self._found("events", self.monitor.poll())),
+                ("digital signatures", 0.5, 300, lambda: self._found("events", self.monitor.settle())),
+                ("Windows startup", STARTUP_SECONDS, 300, lambda: self._found("notices", self.new_startup.poll())),
+                ("tracking links", 5, STUCK_SECONDS, self._check_links)):
+            threading.Thread(target=self._keep_checking, args=(name, seconds, limit, check), daemon=True).start()
+        threading.Thread(target=self._refresh_list, daemon=True).start()
         threading.Thread(target=self._send_alerts, daemon=True).start()
         threading.Thread(target=self._scan_downloads, daemon=True).start()
         threading.Thread(target=self._news, daemon=True).start()
         root.after(300, self._drain)
+        root.report_callback_exception = lambda *error: self._log(error[1])
         root.protocol("WM_DELETE_WINDOW", self._hide)
         root.protocol("WM_SAVE_YOURSELF", self.asker.setting.clear)  # Windows is shutting down
         self._start_tray()
@@ -149,8 +116,9 @@ class App:
         def item(text, what, **kw):
             return pystray.MenuItem(text, lambda: self.results.put(("tray", what)), **kw)
         try:
-            self.tray = pystray.Icon("MalFusionGuard", Image.open(FILES / "logo.png"), "MalFusion Guard", pystray.Menu(
+            self.tray = pystray.Icon("MalFusionGuard", badge(0), "MalFusion Guard", pystray.Menu(
                 item("Open MalFusion Guard", "show", default=True),
+                item(lambda _i: f"Show open alerts ({self.center.waiting()})", "alerts", visible=lambda _i: self.center.waiting() > 0),
                 item(lambda _i: "Resume protection" if self.paused.is_set() else "Pause protection", "pause"),
                 item("Look for updates", "update"), pystray.Menu.SEPARATOR, item("Quit (stops protection)", "quit")))
             self.tray.run_detached()
@@ -162,6 +130,10 @@ class App:
             self.root.deiconify()
             self.root.lift()
             self.root.focus_force()
+        elif what == "alerts":
+            self.center.reopen_all()
+            self._show_alerts()
+            self.popup.keyboard()
         elif what == "pause":
             self._toggle_pause()
             self.tray.update_menu()
@@ -271,7 +243,7 @@ class App:
 
     def _when_quiet(self, action):
         """Not while a question is open, a file is scanned or a sign-in code is shown."""
-        if self.dialog is not None or self.waiting or self.questions or self.scanning \
+        if self.center.waiting() or self.questions or self.scanning \
                 or (not self.unlocked.is_set() and self.login_code.cget("text")):
             self.root.after(5000, lambda: self._when_quiet(action))
         else:
@@ -439,19 +411,27 @@ class App:
             self.tiles[key].pack(anchor="w", padx=20, pady=(4 if self.compact else 12, 0))
             label(tile, title, 12, MUTED).pack(anchor="w", padx=20, pady=(0, 4 if self.compact else 12))
 
-        heading(page, "Recent warnings", 14).pack(anchor="w", pady=(0, 8))
+        line = ctk.CTkFrame(page, fg_color="transparent")
+        line.pack(fill="x", pady=(0, 8))
+        heading(line, "Recent warnings", 14).pack(side="left")
+        label(line, "Double-click one that waits for you to open it again.", 12, MUTED).pack(side="right")
         frame, self.recent = self._table(page, (("time", "Time", 70), ("what", "Warning", 150), ("program", "Program", 220),
                                                 ("choice", "Your choice", 130)))
         frame.pack(fill="both", expand=True)
+        self.recent.bind("<Double-1>", lambda event: self._reopen(self.recent.identify_row(event.y)))
 
     def _page_connections(self, page):
-        label(page, "New connections since Guard started. Select one to block it.", 13, MUTED).pack(anchor="w", pady=(0, 10))
+        label(page, "New connections, and why Guard did or did not ask. Select one to block it.", 13, MUTED).pack(anchor="w", pady=(0, 10))
         bar = ctk.CTkFrame(page, fg_color="transparent")
         bar.pack(side="bottom", fill="x", pady=(12, 0))
         button(bar, "Block selected...", self._block_selected, "danger", width=170).pack(side="left")
-        frame, self.table = self._table(page, (("status", "Status", 105), ("program", "Program", 135),
-                                               ("ip", "Address", 120), ("port", "Port", 45), ("country", "Country", 62),
-                                               ("time", "First seen", 70)))
+        self.row_text = label(bar, "", 12, MUTED, wraplength=360)
+        self.row_text.pack(side="left", padx=(14, 0))
+        frame, self.table = self._table(page, (("status", "Status", 92), ("program", "Program", 125), ("ip", "Address", 130),
+                                               ("country", "Country", 62), ("time", "Time", 64), ("alert", "Alert", 190)))
+        for column in ("status", "country", "time"):
+            self.table.column(column, stretch=False)
+        self.table.bind("<<TreeviewSelect>>", lambda _e: self._row_selected())
         frame.pack(fill="both", expand=True)
 
     def _page_scan(self, page):
@@ -497,7 +477,9 @@ class App:
         self.links_text.pack(anchor="w", padx=20)
         self.ask_switch = ctk.CTkSwitch(box, text="Ask me before one is opened, also for short links", font=(FONT, 13), text_color=TEXT,
                                         progress_color=ACCENT, button_color=KNOB, button_hover_color=KNOB, fg_color=EDGE, command=self._toggle_asking)
-        self.ask_switch.pack(anchor="w", padx=20, pady=(8, 14))
+        self.ask_switch.pack(anchor="w", padx=20, pady=(8, 0))
+        self.ask_text = label(box, "", 12, MUTED, wraplength=440)
+        self.ask_text.pack(anchor="w", padx=(62, 20), pady=(0, 12))
         self._show_links()
         label(page, "Addresses and programs that Guard blocked in Windows Firewall.", 13, MUTED).pack(anchor="w", pady=(0, 10))
         bar = ctk.CTkFrame(page, fg_color="transparent")
@@ -527,40 +509,59 @@ class App:
             works = self.asker.start() if on else (self.asker.stop(), False)[1]
         except OSError:
             works = False
-        (self.ask_switch.select if works else self.ask_switch.deselect)()
+        (self.ask_switch.select if on else self.ask_switch.deselect)()
+        self._got_link_state("" if not on else "on" if works else "taken")
         return works
+
+    def _got_link_state(self, state):
+        self.link_state = state
+        self.ask_text.configure(text_color=AMBER if state == "taken" else MUTED, text={
+            "on": "Works in browsers that use the Windows proxy settings, such as Chrome and Edge.",
+            "taken": "Not working now: another proxy is in use, for example from your company or a VPN. Guard does not change it and "
+                     "starts asking by itself once it is gone."}.get(state, "Off: such links open without a question."))
+
+    def _check_links(self):
+        state = self.asker.keep()
+        if state != self.link_state:
+            self.results.put(("link_state", state))
 
     def _toggle_asking(self):
         on = bool(self.ask_switch.get())
-        works = self._set_asking(on)
-        if on and not works:
-            messagebox.showwarning("MalFusion Guard", "Windows already uses another proxy, for example from your company or a VPN. "
-                                   "Guard does not change it, so it cannot ask about links here.")
-            return
+        self._set_asking(on)
         self.store.data["ask_links"] = on
         self.store.save()
 
     def _got_question(self, question):
-        if links.present() and question.kind == "logger":  # the user chose to block these always
-            self.asker.decide(question, False)
-            return
         logger = question.kind == "logger"
         event = core.Event("", 0, question.host, "", 0, level="danger" if logger else "warning", kind="link", tool=question.host, reasons=[
             "It is a known tracking service: it records who opens the link." if logger else
             "It is a link shortener: it hides where the link really leads.",
             "It would get your IP address, rough location, device and browser details.",
             "Guard is holding the request. Nothing has been sent yet."])
+        if links.present() and logger:  # the user chose to block these always: no question, but never silently
+            self.asker.decide(question, False)
+            self._list(event, "No: always blocked")
+            self._record(event, "blocked")
+            if time.monotonic() - self.told_blocked.get(question.site, -60) >= 60:
+                self.told_blocked[question.site] = time.monotonic()
+                self._notify(f"Blocked a link to {question.host}, as you chose under Blocked. Nothing was sent to it.")
+            return
         self.questions[event.event_id] = question
         self._add(event)
+
+    def _got_unanswered(self, question):
+        """Nobody answered in time, so the link was blocked."""
+        for event in [e for e in self.center.open if self.questions.get(e.event_id) is question]:
+            self.questions.pop(event.event_id, None)
+            self.center.answer(event, "missed")
+            self._record(event, "missed")
+            self._show_alerts()
 
     def _answer_link(self, event: core.Event, allowed: bool, safely: bool = False):
         question = self.questions.pop(event.event_id, None)
         if question is None:
             return
-        late = question.done.is_set()
         self.asker.decide(question, allowed)
-        if allowed and late:
-            messagebox.showinfo("MalFusion Guard", "The browser stopped waiting. Reload the page within 2 minutes to open the link.")
         if safely:
             if question.url:
                 self._got_safe_link((question.host, question.url))
@@ -618,6 +619,7 @@ class App:
                               "notice bank pages. Titles stay on this PC and are not saved.")
         self.auto_update = saved_switch("auto_update", "Update Guard automatically",
                                   "New versions come from MalFusion's own website and are checked before they are installed.")
+        self.sound = saved_switch("sound", "Play a sound with every new alert")
         self.light = saved_switch("light", "Light theme")
         self.startup_switch = switch(setup.starts_with_windows(), "Start Guard with Windows", "", self._startup_switched)
         ctk.CTkFrame(box, height=1, fg_color=LINE).pack(fill="x", padx=20, pady=(18, 0))
@@ -625,14 +627,15 @@ class App:
         row.pack(anchor="w", padx=20, pady=(16, 0))
         self.update_button = button(row, "Look for updates", self._look_for_updates, width=210)
         self.update_button.pack(side="left", padx=(0, 10))
-        button(row, "Forget my Allow choices", self._clear_allowed, width=210).pack(side="left")
+        button(row, "Forget my Allow choices", self._clear_allowed, width=210).pack(side="left", padx=(0, 10))
+        button(row, "Show a test alert", self._test_alert, width=170).pack(side="left")
         self.version_text = label(box, f"Version {setup.VERSION}", 12, MUTED, wraplength=430)
         self.version_text.pack(anchor="w", padx=20, pady=(8, 18))
 
     # ================================================================ settings
     def _switched(self, key):
         item = {"strict": self.strict, "downloads": self.auto_scan, "banking": self.banking, "auto_update": self.auto_update,
-                "light": self.light}[key]
+                "light": self.light, "sound": self.sound}[key]
         self.store.data[key] = bool(item.get())
         self.store.save()
         if key == "strict":
@@ -640,13 +643,18 @@ class App:
         elif key == "light":
             use_theme(self.store.data["light"])
             self._style_tables()
+            self._show_alerts()
 
     def _startup_switched(self):
         if setup.is_program():
             setup.start_with_windows(bool(self.startup_switch.get()))
 
     def _look_again(self):
-        self.asked.clear()
+        self.center.allowed.clear()
+        for event in [e for e in self.center.open if e.only_foreign and not self.store.data["strict"]]:
+            self.center.answer(event, "ended")
+            self._record(event, "ended")
+        self._show_alerts()
         self.table.delete(*self.table.get_children())
         self.rows.clear()
         self.counts.update(seen=0, foreign=0)
@@ -664,7 +672,7 @@ class App:
         if self.paused.is_set():
             self.paused.clear()
             self.pause_button.configure(text="Pause")
-            self._set_status("Protection is on", "", GREEN)
+            self._show_health()
         else:
             self.paused.set()
             self.pause_button.configure(text="Resume")
@@ -740,11 +748,10 @@ class App:
         for question in self.questions.values():
             self.asker.decide(question, False)
         self.questions.clear()
-        self.waiting.clear()
+        self.center.clear()
+        self.history.clear()
         self.outbox.clear()
-        if self.dialog is not None:
-            self.dialog.destroy()
-            self.dialog = None
+        self._show_alerts()
         # The next person to sign in must not see what the last one did.
         for table in (self.recent, self.scans):
             table.delete(*table.get_children())
@@ -963,26 +970,53 @@ class App:
             self.results.put((kind, value))
         threading.Thread(target=work, daemon=True).start()
 
-    def _watch(self):
-        self.blocklist.load()
-        next_refresh = next_startup = 0.0
+    def _log(self, error: BaseException):
+        """Errors stay on this PC, in %LOCALAPPDATA%\\MalFusionGuard\\errors.log."""
+        try:
+            LOG.parent.mkdir(parents=True, exist_ok=True)
+            old = LOG.read_text(encoding="utf-8")[-50000:] if LOG.is_file() else ""
+            LOG.write_text(old + time.strftime("%Y-%m-%d %H:%M:%S ") + "".join(traceback.format_exception(error)) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _found(self, kind, events):
+        if events:
+            self.results.put((kind, events))
+
+    def _keep_checking(self, name, seconds, limit, check):
+        """Runs `check` for as long as Guard runs. An error is shown in the overview and the check goes on."""
         while True:
-            if time.monotonic() >= next_refresh:
-                ok = self.blocklist.refresh()
-                next_refresh = time.monotonic() + (6 * 3600 if ok else 600)
             if self.unlocked.is_set() and not self.paused.is_set():
+                now, error, _ = self.health.get(name, (time.monotonic(), "", limit))
+                self.health[name] = now, error, limit
                 try:
-                    self.results.put(("events", self.remote.poll()))  # first: it is quick and more urgent
-                    self.results.put(("events", self.sharing.poll()))
-                    if self.store.data["banking"]:
-                        self.results.put(("notices", self.bank.poll(self.remote.connected)))
-                    self.results.put(("events", self.monitor.poll()))
-                    if time.monotonic() >= next_startup:
-                        next_startup = time.monotonic() + STARTUP_SECONDS
-                        self.results.put(("notices", self.new_startup.poll()))
-                except Exception as exc:  # keep watching, but say so
-                    self.results.put(("error", f"{type(exc).__name__}: {exc}"))
-            time.sleep(POLL_SECONDS)
+                    check()
+                    self.health[name] = time.monotonic(), "", limit
+                except Exception as exc:
+                    if not error:
+                        self._log(exc)
+                    self.health[name] = now, f"{type(exc).__name__}: {exc}"[:200], limit
+            else:
+                self.health.pop(name, None)
+            time.sleep(seconds)
+
+    def _check_remote(self):
+        self._found("events", self.remote.poll())
+        if self.store.data["banking"]:
+            self._found("notices", self.bank.poll(self.remote.connected))
+
+    def _check_sharing(self):
+        self._found("events", self.sharing.poll())
+
+    def _refresh_list(self):
+        self.blocklist.load()
+        while True:
+            try:
+                ok = self.blocklist.refresh()
+            except Exception as exc:
+                ok = False
+                self._log(exc)
+            time.sleep(6 * 3600 if ok else 600)
 
     def _scan_downloads(self):
         """Only while switched on, signed in and not paused. Files that arrive at other times are not uploaded later."""
@@ -1059,23 +1093,70 @@ class App:
         self._run("blocked", core.blocked_addresses)
 
     def _drain(self):
-        try:
-            while True:
+        """Takes what the threads found. It plans its next run first, so that neither an error nor an open question box can stop it."""
+        self.root.after(200, self._drain)
+        while True:
+            try:
                 kind, value = self.results.get_nowait()
+            except queue.Empty:
+                break
+            try:
                 getattr(self, "_got_" + kind)(value)
-        except queue.Empty:
-            pass
-        if self.waiting and self.dialog is None:
-            self._ask(self.waiting.pop(0))
-        self.root.after(300, self._drain)
+            except Exception as exc:
+                self._log(exc)
+        if time.monotonic() >= self.next_tick:
+            self.next_tick = time.monotonic() + 1
+            try:
+                self._tick()
+            except Exception as exc:
+                self._log(exc)
+
+    def _tick(self):
+        """Once a second."""
+        before = len(self.center.open)
+        for event in self.center.due(self._still):
+            self._record(event, "ended")
+        for event in [e for e in self.center.open if e.kind == "share" and not self._still(e)]:
+            self.center.answer(event, "ended")
+            self._record(event, "ended")
+        if len(self.center.open) != before:
+            self._show_alerts(sound=len(self.center.open) > before)
+        self.popup.keep_in_front()
+        if self.popup.covered():
+            newest = self.center.open[0].event_id if self.center.open else ""
+            if newest != self.toasted:
+                self.toasted = newest
+                self._notify("Guard has an alert, but another window covers it. Click this icon and choose Show open alerts.")
+        if self.unlocked.is_set() and not self.paused.is_set():
+            self._show_health()
+
+    def _still(self, event: core.Event) -> bool:
+        """Is this still going on?"""
+        if event.kind == "share":
+            return event.tool in self.sharing.active
+        if event.kind == "rdp":
+            return "rdp:" + event.ip in self.remote.active
+        if event.kind in ("download", "startup"):
+            return not event.path or os.path.isfile(event.path)
+        return bool(core.matching_pids(event.program, event.path))
+
+    def _show_health(self):
+        now, broken = time.monotonic(), []
+        for name, (success, error, limit) in list(self.health.items()):
+            if now - success > limit:
+                broken.append(f"{name} ({error or 'no answer'})")
+        if broken:
+            self._set_status("Protection is not complete", f"Not checked right now: {', '.join(broken)}. Guard keeps trying.", AMBER)
+        elif self.blocklist.version or self.blocklist.addresses:
+            self._set_status("Protection is on", "", GREEN)
+        else:
+            self._set_status("Protection is on", "The list of malicious servers is not loaded yet; the other checks work.", GREEN)
 
     def _got_events(self, events):
         if self.paused.is_set() or not self.unlocked.is_set():
             return
         for event in events:
             self._add(event)
-        self._set_status("Protection is on", "" if self.blocklist.addresses or self.blocklist.networks else
-                         "The list of malicious servers could not be loaded; other checks still work.", GREEN)
         for key in ("seen", "foreign", "warnings"):
             self.tiles[key].configure(text=str(self.counts[key]))
 
@@ -1084,12 +1165,42 @@ class App:
             for event in events:
                 self._warn(event)
 
-    def _warn(self, event: core.Event):
-        """A warning that is not about a network connection, so it is not in the connections table."""
-        self.waiting.insert(0, event) if event.kind == "screen" else self.waiting.append(event)
-        self.counts["warnings"] += 1
-        self.tiles["warnings"].configure(text=str(self.counts["warnings"]))
-        self._record(event, "shown")
+    def _warn(self, event: core.Event) -> str:
+        """Open an alert. Returns '' or the reason why there is none."""
+        reason = self.center.offer(event)
+        if not reason:
+            self.counts["warnings"] += 1
+            self.tiles["warnings"].configure(text=str(self.counts["warnings"]))
+            self._record(event, "shown")
+        self._show_alerts(sound=not reason or event.live)
+        return reason
+
+    def _show_alerts(self, sound=False):
+        self.popup.show(self.center.open)
+        if sound and self.store.data["sound"]:
+            try:
+                winsound.PlaySound("SystemExclamation", winsound.SND_ALIAS | winsound.SND_ASYNC)
+            except RuntimeError:
+                pass  # no sound device
+        if self.tray:
+            number = self.center.waiting()
+            self.tray.icon = badge(number)
+            self.tray.title = f"MalFusion Guard: {number} open alert{'s' if number > 1 else ''}" if number else "MalFusion Guard"
+            self.tray.update_menu()
+
+    def _reopen(self, event_id: str):
+        if event_id and self.center.reopen(event_id):
+            self._show_alerts()
+            self.popup.select(event_id)
+            self.popup.keyboard()
+
+    def _test_alert(self):
+        self._tell("", kind="test")
+
+    def _tell(self, text: str, reasons=(), kind="problem"):
+        """A message that must be seen, also when Guard's window is closed."""
+        self.center.offer(core.Event("", 0, text, "", 0, level="warning", kind=kind, reasons=list(reasons)))
+        self._show_alerts(sound=True)
 
     def _got_download(self, value):
         user, path, version, result, error = value
@@ -1114,11 +1225,7 @@ class App:
         event, ok = value
         self._record(event, "removed" if ok else "failed")
         if not ok:
-            messagebox.showwarning("MalFusion Guard", f"{event.program} was NOT removed. It may be open, already moved, or "
-                                   "changed since the scan. Do not open it.")
-
-    def _got_error(self, text):
-        self._set_status("Could not read connections", f"{text}. Trying again.", RED)
+            self._tell(f"{event.program} was NOT removed.", ["It may be open, already moved, or changed since the scan. Do not open it."])
 
     def _got_blocked(self, items):
         self.blocked.delete(*self.blocked.get_children())
@@ -1132,8 +1239,7 @@ class App:
         if event is not None:
             self._record(event, "blocked" if ok else "failed")
         if not ok:
-            messagebox.showwarning("MalFusion Guard", f"{target} was NOT {'blocked' if block else 'unblocked'}. "
-                                   "Windows needs administrator approval for this change.")
+            self._tell(f"{target} was NOT {'blocked' if block else 'unblocked'}.", ["Windows needs administrator approval for this change."])
 
     def _got_closed(self, value):
         event, block, closed, blocked = value
@@ -1141,23 +1247,22 @@ class App:
         problems = ([] if closed else ["is still running"]) + (["was NOT blocked"] if block and not blocked else [])
         self._record(event, "failed" if problems else "closed_blocked" if block else "closed")
         if problems:
-            messagebox.showwarning("MalFusion Guard", f"{event.tool} " + " and ".join(problems) + ". If someone is "
-                                   "controlling this PC, disconnect it from the internet now.")
+            self._tell(f"{event.tool or event.program} " + " and ".join(problems) + ".",
+                       ["If someone is controlling this PC, disconnect it from the internet now."])
 
     def _got_sharing_stopped(self, value):
         event, stopped = value or (None, False)
         if event:
             self._record(event, "closed" if stopped else "failed")
         if not stopped:
-            messagebox.showwarning("MalFusion Guard", "Your screen is still being shared. Click Stop sharing in the browser "
-                                   "or close the browser.")
+            self._tell("Your screen is still being shared.", ["Click Stop sharing in the browser or close the browser."])
 
     def _got_signed_out(self, message):
         self._show_account()
         if message and not self.cloud.signed_in:
             self._reset_gate(f"{message} Your PC is not being watched until you do.", AMBER)
-            if self.tray:  # the window may be closed: without this nobody notices that the protection stopped
-                self._notify("You are signed out and this PC is no longer watched. Open Guard and sign in again.")
+            # The window may be closed: without this nobody notices that the protection stopped.
+            self._tell("You are signed out and this PC is no longer watched.", ["Open Guard and sign in again."])
 
     def _got_scan_progress(self, fraction):
         self.scan_bar.set(fraction)
@@ -1168,11 +1273,12 @@ class App:
         self._on_scan_done(*value)
 
     # ================================================================ events
-    def _add(self, event: core.Event):
+    def _list(self, event: core.Event, alert: str):
+        """A row in the Connections list, with the reason why there is or is not an alert."""
         row = self.table.insert("", 0, tags=(event.level,), values=(
             "Link" if event.kind == "link" else "Screen sharing" if event.kind == "share" else "Remote access" if event.kind != "address" else ("Foreign" if event.only_foreign else LABELS[event.level]),
             f"{event.program} ({event.tool})" if event.kind in ("remote", "share") else event.program,
-            event.ip or "-", event.port or "-", event.country or "-", time.strftime("%H:%M:%S")))
+            (f"[{event.ip}]" if ":" in event.ip else event.ip) + f":{event.port}" if event.ip else "-", event.country or "-", time.strftime("%H:%M:%S"), alert))
         self.rows[row] = event
         if event.kind == "address":
             self.counts["seen"] += 1
@@ -1181,25 +1287,31 @@ class App:
             oldest = self.table.get_children()[-1]
             self.table.delete(oldest)
             self.rows.pop(oldest, None)
-        if not event.ask:
+
+    def _row_selected(self):
+        """The whole text, because the columns are narrow on a small screen."""
+        row = next(iter(self.table.selection()), "")
+        if row in self.rows:
+            event, alert = self.rows[row], self.table.set(row, "alert")
+            self.row_text.configure(text=f"{event.program} {event.ip}\nAlert: {alert}")
+
+    def _add(self, event: core.Event):
+        if event.ask:
+            reason = self._warn(event)
+            self._list(event, f"No: {reason[0].lower()}{reason[1:]}" if reason else "Yes")
             return
-        if event.kind == "address":
-            # One question per program, not one for each of its servers. A known malicious server always asks.
-            key = event.ip if event.level == "danger" else "program " + (event.path or event.program).lower()
-            if key in self.asked:
-                return
-            self.asked.add(key)
-            self.waiting.append(event)
-        else:
-            self.waiting.insert(0, event)  # RemoteWatch and ShareWatch report each case only once
-        self.counts["warnings"] += 1
-        self._record(event, "shown")
+        self._list(event, "When someone connects" if event.kind == "remote" and event.level == "notice" else
+                   "No: you allowed this" if "You allowed this." in event.reasons or event.kind in ("remote", "share") else
+                   "No: nothing suspicious" if event.level == "ok" else
+                   "No: signature not readable" if not event.path or "could not be checked" in event.reasons[-1] else "No: signed program")
 
     def _record(self, event: core.Event, action: str):
         """Show a warning and the choice made in the overview, and queue both for the website."""
         names = {"shown": "Waiting for you", "allowed": "Allowed", "always": "Always allowed", "blocked": "Blocked",
                  "closed": "Closed", "closed_blocked": "Closed and blocked",
-                 "removed": "In Recycle Bin", "failed": "Action failed"}
+                 "removed": "In Recycle Bin", "failed": "Action failed", "ended": "Ended by itself", "later": "Waiting for you",
+                 "missed": "Blocked, no answer"}
+        self.history[event.event_id] = event
         if not self.recent.exists(event.event_id):
             what = {"remote": "Remote access", "share": "Screen shared", "link": "Tracking link" if event.level == "danger" else "Short link", "rdp": "Remote Desktop", "screen": "Bank page open", "download": "Download",
                     "startup": "New startup"}.get(event.kind, ("Foreign" if event.only_foreign else LABELS[event.level]))
@@ -1207,73 +1319,32 @@ class App:
                 time.strftime("%H:%M"), what, event.program, names[action]))
             for old in self.recent.get_children()[100:]:
                 self.recent.delete(old)
+                self.history.pop(old, None)
         else:
             self.recent.set(event.event_id, "choice", names[action])
-        if self.cloud.signed_in:
+        action = {"missed": "blocked"}.get(action, action)
+        if self.cloud.signed_in and action not in ("ended", "later"):  # the website knows only real choices
             self.outbox.append((event, action))
 
-    def _ask(self, event: core.Event):
-        """The question. Closing it or pressing Escape allows it this time and changes nothing."""
-        remote = event.kind in ("remote", "rdp")
-        title = {"remote": "Someone is connecting to this PC" if event.live else "Someone may see or control this screen",
-                 "link": "This link collects your data" if event.level == "danger" else "This link may collect your data",
-                 "share": "Your screen is being shared", "rdp": "Someone may see or control this screen",
-                 "screen": "Stop: do not use your bank now", "startup": "New program in Windows startup",
-                 "download": "Dangerous download" if event.level == "danger" else "Suspicious download"}.get(
-            event.kind, "Known malicious server" if event.level == "danger" else "Foreign connection" if event.only_foreign else
-            "Suspicious foreign connection")
-        headline = {"remote": f"Incoming {event.tool} session" if event.live else f"{event.tool} is running",
-                    "link": f"A link to {event.tool} is being opened",
-                    "share": f"{event.tool} is showing your screen to others",
-                    "rdp": f"Remote Desktop connection from {event.ip} ({event.country or 'local or unknown'})",
-                    "screen": f"{event.tool} is connected while a bank or payment page is open",
-                    "startup": f"{event.program} will now start with Windows", "download": event.program,
-                    }.get(event.kind, f"{event.program} is connected to {event.ip} ({event.country or 'unknown country'})")
-        advice = {
-            "screen": "Close the bank page, then close the remote program. Never read out or type an OTP or PIN while someone "
-                      "is connected. If money is missing, call your bank, and in India also 1930.",
-            "link": "Block ends the request here. View safely lets the MalFusion website open it for you, so the sender does not see "
-                    "you. If you did not click a link, a page or message tried to load it by itself: block it.",
-            "share": "If you did not mean to share, or a stranger asked you to, stop it. Stopping does not leave the meeting.",
-            "startup": "If you just installed this program, this is probably normal. If not, turn it off in Windows' startup "
-                       "settings and scan the file.",
-            "download": "Do not open the file unless you are sure where it came from. The Recycle Bin lets you get it back.",
-        }.get(event.kind) or (("If a caller, message or website asked you to open this, close it: that is a common scam. "
-                  "Banks, Microsoft and the police never ask for it.") if remote else (
-            "Blocking stops every program on this PC from reaching this address. You can undo it under Blocked."))
+    def _closed(self, event: core.Event):
+        """The X or Escape: a link is blocked, a message is done, everything else comes back in ten minutes."""
+        if event.kind == "link":
+            self._finish(event, lambda: self._answer_link(event, False), "blocked")
+        elif event.kind in ("problem", "test"):
+            self._finish(event, None, None)
+        else:
+            self._finish(event, None, "later")
 
-        win = self.dialog = ctk.CTkToplevel(self.root, fg_color=CARD)
-        win.title("MalFusion Guard warning")
-        # customtkinter sets its own icon after 200 ms, so ours has to come after that.
-        win.after(300, lambda: win.winfo_exists() and win.wm_iconbitmap(str(FILES / "logo.ico")))
-        win.resizable(False, False)
-        win.attributes("-topmost", True)
-        strip = ctk.CTkFrame(win, fg_color="#7f1d1d" if event.level == "danger" else "#78350f", corner_radius=0)
-        strip.pack(fill="x")
-        heading(strip, title, 16, "#ffffff").pack(anchor="w", padx=22, pady=14)
-        body = ctk.CTkFrame(win, fg_color="transparent")
-        body.pack(fill="both", padx=22, pady=18)
-        label(body, headline, 15, bold=True, wraplength=500).pack(anchor="w")
-        if event.path:
-            label(body, event.path, 12, MUTED, wraplength=500).pack(anchor="w")
-        reasons = card(body)
-        reasons.pack(fill="x", pady=12)
-        reasons.configure(fg_color=BG)
-        for i, reason in enumerate(event.reasons):
-            label(reasons, "\u2022  " + reason, 13, wraplength=470).pack(
-                anchor="w", padx=14, pady=(10 if i == 0 else 2, 10 if i == len(event.reasons) - 1 else 2))
-        label(body, advice, 13, MUTED, wraplength=500).pack(anchor="w", pady=(0, 14))
+    def _finish(self, event: core.Event, action, record):
+        self.center.answer(event, record or "")
+        self._show_alerts()
+        if record:
+            self._record(event, record)
+        if action:
+            action()
 
-        def close(action=None, record="allowed"):
-            if event.kind == "link" and action is None:  # closing the question must not let the request through
-                action, record = (lambda: self._answer_link(event, False)), "blocked"
-            self.dialog = None
-            win.destroy()
-            if record:
-                self._record(event, record)
-            if action:
-                action()
-
+    def _choices(self, event: core.Event):
+        """[(text, style, function)] for the alert window"""
         def always():
             if event.kind == "address":
                 self.store.allow("allowed_ips", event.ip)
@@ -1283,7 +1354,9 @@ class App:
                 self.store.allow("allowed_programs", event.path.lower())
 
         # (text, style, action, recorded choice); None is recorded once the result is known
-        if event.kind == "link":
+        if event.kind in ("problem", "test"):
+            choices = [("OK" if event.kind == "problem" else "It works", "primary", None, None)]
+        elif event.kind == "link":
             choices = [("Block", "danger", lambda: self._answer_link(event, False), "blocked"),
                        ("View safely", "primary", lambda: self._answer_link(event, False, True), "blocked"),
                        ("Allow this time", "secondary", lambda: self._answer_link(event, True), "allowed")]
@@ -1292,10 +1365,10 @@ class App:
                                                                       self._answer_link(event, True)), "always"))
         elif event.kind == "download":
             choices = [("Move to Recycle Bin", "danger", lambda: self._recycle(event), None),
-                       ("Open report", "secondary", lambda: self._report_again(event), None),
+                       ("Open report", "secondary", lambda: webbrowser.open(self.report_urls[event.event_id]), "open"),
                        ("Keep the file", "secondary", None, "allowed")]
         elif event.kind == "startup":
-            choices = [("Open startup settings", "primary", lambda: os.startfile("ms-settings:startupapps"), "shown"),
+            choices = [("Open startup settings", "primary", lambda: os.startfile("ms-settings:startupapps"), "open"),
                        ("I expected this", "secondary", None, "allowed")]
         elif event.kind == "screen" and event.path:
             choices = [(f"Close {event.tool} now", "danger", lambda: self._close(event, False), None),
@@ -1311,20 +1384,15 @@ class App:
                 choices.insert(1, ("Close and block", "secondary", lambda: self._close(event, True), None))
                 choices.append(("Always allow", "secondary", always, "always"))
         elif event.kind in ("rdp", "screen"):
-            choices = [("Open Remote Desktop settings", "danger", lambda: os.startfile("ms-settings:remotedesktop"), "shown"),
+            choices = [("Open Remote Desktop settings", "danger", lambda: os.startfile("ms-settings:remotedesktop"), "open"),
                        ("I expected this", "secondary", None, "allowed")]
         else:
             choices = [("Block address", "danger", lambda: self._change(event.ip, True, event), None),
                        ("Allow this time", "secondary", None, "allowed"),
                        ("Always allow " + ("address" if event.level == "danger" else "program"), "secondary", always, "always")]
-        row = ctk.CTkFrame(body, fg_color="transparent")
-        row.pack(fill="x")
-        self._row_of_buttons(row, [(text, kind, lambda a=action, r=record: close(a, r)) for text, kind, action, record in choices])
-        win.protocol("WM_DELETE_WINDOW", close)
-        win.bind("<Escape>", lambda _e: close())
-        win.update_idletasks()
-        win.wm_geometry(f"+{max(0, win.winfo_screenwidth() - win.winfo_reqwidth() - 24)}"
-                        f"+{max(0, win.winfo_screenheight() - win.winfo_reqheight() - 100)}")
+        # "open": the alert stays, because looking something up is not a decision.
+        return [(text, style, action if record == "open" else lambda a=action, r=record: self._finish(event, a, r))
+                for text, style, action, record in choices]
 
     # ================================================================ actions
     def _change(self, target: str, block: bool, event: core.Event | None = None):
@@ -1338,11 +1406,6 @@ class App:
 
     def _recycle(self, event: core.Event):
         self._run("recycled", lambda: (event, watch.recycle(event.path, self.stamps[event.event_id])))
-
-    def _report_again(self, event: core.Event):
-        """Show the report and keep the question open: reading is not a decision."""
-        webbrowser.open(self.report_urls[event.event_id])
-        self.root.after(1500, lambda: self.waiting.insert(0, event) if self.unlocked.is_set() else None)
 
     def _stop_sharing(self, event: core.Event):
         self._run("sharing_stopped", lambda: (event, watch.stop_sharing(event.tool)))
@@ -1360,7 +1423,8 @@ class App:
         for row in self.table.selection():
             event = self.rows[row]
             if event.kind in ("remote", "share"):
-                self.waiting.insert(0, event)
+                self.center.offer(event)
+                self._show_alerts()
             elif event.kind == "link":
                 messagebox.showinfo("MalFusion Guard", "Use Block next to Tracking links on the Blocked page to block these sites always.")
             elif not core.is_public(event.ip):

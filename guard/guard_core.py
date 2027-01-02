@@ -82,6 +82,7 @@ class Store:
                      "allowed_ips": [], "allowed_programs": [],
                      "ask_links": True, "no_install": False, "asked_startup": False, "auto_update": True, "allowed_sites": [],
                      "light": False,  # light theme
+                     "sound": True,  # with every new alert
                      "downloads": False, "banking": False}  # both need the user's consent, so off at first
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))
@@ -118,10 +119,30 @@ def signed_file(path: str) -> str:
 
 
 class Signatures:
-    """Authenticode status per program, cached until the file changes. PowerShell does the checking."""
+    """Authenticode status per program, cached until the file changes. PowerShell does the checking.
+
+    A check that failed (PowerShell too slow, file in use) is not a result: it is tried again after UNSURE_SECONDS."""
+
+    UNSURE_SECONDS = 20
 
     def __init__(self):
         self._cache = {}
+        self._unsure = {}  # key -> when the check failed
+
+    def _keep(self, key, found: tuple[bool | None, str]):
+        if found[0] is None:
+            self._unsure[key] = time.monotonic()
+        else:
+            self._cache[key] = found
+            self._unsure.pop(key, None)
+
+    def _open(self, key) -> bool:
+        """Must this one be checked now?"""
+        return key not in self._cache and time.monotonic() - self._unsure.get(key, -self.UNSURE_SECONDS) >= self.UNSURE_SECONDS
+
+    def known(self, path: str) -> bool | None:
+        """Like signed(), but never waits: None while the answer is not there yet."""
+        return self._cache.get(self._key(path), (None, ""))[0]
 
     @staticmethod
     def _key(path: str):
@@ -140,17 +161,18 @@ class Signatures:
         key = self._key(path)
         if key is None:
             return None, ""
-        if key not in self._cache:
-            self._cache[key] = self._check([path])[0]
-        return self._cache[key]
+        if self._open(key):
+            self._keep(key, self._check([path])[0])
+        return self._cache.get(key, (None, ""))
 
     def load_many(self, paths: list[str]):
         """Check many programs with one PowerShell: starting it takes longer than checking a file."""
-        todo = {key: path for path in paths if (key := self._key(path)) and key not in self._cache}
+        todo = {key: path for path in paths if (key := self._key(path)) and self._open(key)}
         keys = list(todo)
         for i in range(0, len(keys), 60):
             part = keys[i:i + 60]
-            self._cache.update(zip(part, self._check([todo[k] for k in part])))
+            for key, found in zip(part, self._check([todo[k] for k in part])):
+                self._keep(key, found)
 
     @staticmethod
     def _check(paths: list[str]) -> list[tuple[bool | None, str]]:
@@ -172,7 +194,8 @@ class Signatures:
         rows = [line.strip().partition("|") for line in out.splitlines() if line.strip()]
         if len(rows) != len(paths):
             return unknown
-        return [(None if status in ("", "UnknownError") else status == "Valid", name if status == "Valid" else "")
+        # "UnknownError" with a signer: signed, but by nobody that Windows trusts, for example with a self-made certificate.
+        return [(None if status in ("", "UnknownError") and not name else status == "Valid", name if status == "Valid" else "")
                 for status, _, name in rows]
 
 
@@ -181,6 +204,7 @@ class BlockList:
 
     def __init__(self, path: Path = DATA_DIR / "blocklist.txt"):
         self.path, self.addresses, self.networks = path, set(), []
+        self.version = 0  # counts up with every new list
 
     def parse(self, text: str):
         addresses, networks = set(), []
@@ -197,6 +221,7 @@ class BlockList:
             else:
                 networks.append(net)
         self.addresses, self.networks = addresses, networks
+        self.version += 1
 
     def load(self):
         try:
@@ -283,17 +308,57 @@ def judge(event: Event, home: str, strict: bool, listed: bool, signed: bool | No
     return event
 
 
+@dataclass
+class Seen:
+    last: float  # when this program was last connected to this address
+    version: int  # of the list of malicious servers it was compared with
+    listed: bool
+
+
 class Monitor:
-    """poll() returns an Event for every program/address pair not seen before in this session."""
+    """poll() returns an Event for every program/address pair that is new, was away for FORGET_SECONDS or is newly listed.
+
+    It never waits. An event whose program must first be checked for a signature comes from settle() instead, which takes seconds."""
+
+    FORGET_SECONDS = 600
+    TRIES = 4  # for a signature check that fails
 
     def __init__(self, store: Store, blocklist: BlockList, signatures: Signatures):
         self.store, self.blocklist, self.signatures = store, blocklist, signatures
-        self.seen: set[tuple[str, str]] = set()
+        self.seen: dict[tuple[str, str], Seen] = {}
+        self.pending: list[tuple[Event, int]] = []  # (event, failed tries)
         self.lock = threading.Lock()
 
     def reset(self):
         with self.lock:
             self.seen.clear()
+            self.pending.clear()
+
+    def _new(self, key: tuple[str, str], ip: str) -> bool:
+        now, version = time.monotonic(), self.blocklist.version
+        with self.lock:
+            known = self.seen.get(key)
+            if known is None or now - known.last >= self.FORGET_SECONDS:
+                self.seen[key] = Seen(now, version, ip in self.blocklist)
+                return True
+            known.last = now
+            if known.version == version:
+                return False
+            before, known.version, known.listed = known.listed, version, ip in self.blocklist
+            return known.listed and not before
+
+    def _judge(self, event: Event, listed: bool, signed: bool | None) -> Event:
+        judge(event, self.store.data["home"], self.store.data["strict"], listed, signed)
+        if event.pid == os.getpid() and not listed:  # by process, not by name: a name can be copied
+            event.level = "ok"
+            event.reasons = ["This is MalFusion Guard itself."]
+        elif self._allowed(event) and (event.ip in self.store.data["allowed_ips"] or not listed):
+            event.level = "ok"
+            event.reasons.append("You allowed this.")
+        return event
+
+    def _allowed(self, event: Event) -> bool:
+        return event.ip in self.store.data["allowed_ips"] or event.path.lower() in self.store.data["allowed_programs"]
 
     def poll(self) -> list[Event]:
         events = []
@@ -315,24 +380,47 @@ class Monitor:
                 path = process.exe()
             except (psutil.Error, OSError):
                 path = ""
-            key = ((path or name).lower(), ip)
-            with self.lock:
-                if key in self.seen:
-                    continue
-                self.seen.add(key)
-            event = Event(ip, conn.raddr.port, name, path, conn.pid)
-            listed = ip in self.blocklist
-            judge(event, self.store.data["home"], self.store.data["strict"], listed,
-                  self.signatures.signed(path) if path else None)
-            if conn.pid == os.getpid() and not listed:  # by process, not by name: a name can be copied
-                event.level = "ok"
-                event.reasons = ["This is MalFusion Guard itself."]
-            elif ip in self.store.data["allowed_ips"] or (
-                    path.lower() in self.store.data["allowed_programs"] and not listed):
-                event.level = "ok"
-                event.reasons.append("You allowed this.")
-            events.append(event)
+            if not self._new(((path or name).lower(), ip), ip):
+                continue
+            event, listed = Event(ip, conn.raddr.port, name, path, conn.pid), ip in self.blocklist
+            signed, country = self.signatures.known(path) if path else None, geoip.country(ip, GEO_TABLE)
+            foreign = bool(self.store.data["home"] and country and country != self.store.data["home"])
+            if path and signed is None and foreign and not listed and event.pid != os.getpid() and not self._allowed(event):
+                with self.lock:
+                    self.pending.append((event, 0))
+            else:
+                events.append(self._judge(event, listed, signed))
         return events
+
+    def settle(self) -> list[Event]:
+        """Judge the events that waited for a signature check."""
+        with self.lock:
+            waiting, self.pending = self.pending, []
+        if not waiting:
+            return []
+        self.signatures.load_many(list(dict.fromkeys(event.path for event, _ in waiting)))
+        events = []
+        for event, tries in waiting:
+            signed = self.signatures.known(event.path)
+            if signed is None and tries + 1 < self.TRIES and os.path.isfile(event.path):
+                with self.lock:
+                    self.pending.append((event, tries + 1))
+            else:
+                events.append(self._judge(event, event.ip in self.blocklist, signed))
+                if signed is None and event.level == "notice":
+                    event.reasons.append("Its digital signature could not be checked.")
+        return events
+
+
+def first_start(name: str, path: str) -> float:
+    """When the program that runs now was started; its oldest process counts. Infinity when it does not run."""
+    times = []
+    for pid in matching_pids(name, path):
+        try:
+            times.append(psutil.Process(pid).create_time())
+        except psutil.Error:
+            pass
+    return min(times, default=float("inf"))
 
 
 # ------------------------------------------------------------------ remote-access programs

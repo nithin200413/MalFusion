@@ -20,6 +20,7 @@ from unittest import mock
 
 import guard_cloud as cloud
 import guard_address as address
+import guard_alerts as alerts
 import guard_ask as asking
 import guard_core as core
 import guard_install as setup
@@ -61,7 +62,7 @@ class GuardTests(unittest.TestCase):
         blocklist.addresses = set(listed)
         store = core.Store(self.dir / "s.json")
         store.data["home"] = "IN"
-        signatures = mock.Mock(signed=mock.Mock(return_value=False))
+        signatures = mock.Mock(**{"known.return_value": False})
         monitor = core.Monitor(self.store, blocklist, signatures)
         process = mock.Mock(**{"name.return_value": "x.exe", "exe.return_value": r"C:\Temp\x.exe"})
         with mock.patch.object(core.psutil, "net_connections", return_value=conns), \
@@ -316,6 +317,130 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(run(winreg), double)
 
 
+class AlertTests(unittest.TestCase):
+    """When an alert opens and when it does not. Each of these once went wrong or depended on chance."""
+
+    def setUp(self):
+        self.time, self.start = 1_000_000.0, 999_000.0  # now, and when the program was started
+        self.center = alerts.AlertCenter(lambda name, path: self.start, lambda: self.time)
+
+    @staticmethod
+    def event(ip=RU, program="a.exe", level="warning", kind="address", tool="", live=False):
+        return core.Event(ip, 443, program, "C:\\x\\" + program, 1, level=level, kind=kind, tool=tool, live=live)
+
+    def test_open_alerts_do_not_wait_for_each_other(self):
+        first, visitor = self.event(), self.event("", "AnyDesk.exe", "danger", "remote", "AnyDesk", True)
+        link = self.event("", "unl.one", "danger", "link", "unl.one")
+        self.assertEqual([self.center.offer(e) for e in (first, link, visitor)], ["", "", ""])
+        self.assertEqual(self.center.open, [visitor, link, first])  # all open, the most urgent first
+
+    def test_same_program_joins_its_open_alert(self):
+        first = self.event()
+        self.center.offer(first)
+        self.assertIn("open alert", self.center.offer(self.event(US)))
+        self.assertEqual((len(self.center.open), self.center.more[first.event_id]), (1, {US}))
+        self.assertEqual(self.center.offer(self.event(US, level="danger")), "")  # a known malicious server always has its own
+
+    def test_allow_this_time_ends(self):
+        first = self.event()
+        self.center.offer(first)
+        self.center.answer(first, "allowed")
+        self.assertIn("You allowed it at", self.center.offer(self.event(US)))
+        self.time += alerts.ALLOW_SECONDS + 1
+        self.assertIn("until the program closes", self.center.offer(self.event(US)))
+        self.start = self.time  # closed and started again
+        self.assertEqual(self.center.offer(self.event(US)), "")
+
+    def test_blocking_one_address_does_not_silence_the_program(self):
+        first = self.event()
+        self.center.offer(first)
+        self.center.answer(first, "blocked")
+        self.assertEqual(self.center.offer(self.event(US)), "")
+
+    def test_later_comes_back_while_it_goes_on(self):
+        first, other = self.event(), self.event(US, "b.exe")
+        for event in (first, other):
+            self.center.offer(event)
+            self.center.answer(event, "later")
+        self.assertIn("Put aside", self.center.offer(self.event(US)))
+        self.assertEqual((self.center.due(lambda e: True), self.center.open), ([], []))
+        self.time += alerts.LATER_SECONDS
+        self.assertEqual(self.center.due(lambda e: e is first), [other])  # the other one ended by itself
+        self.assertEqual(self.center.open, [first])
+
+    def test_every_visitor_and_link_is_a_new_alert(self):
+        for make in (lambda: self.event("", "AnyDesk.exe", "danger", "remote", "AnyDesk", True),
+                     lambda: self.event("", "chrome.exe", "warning", "share", "meet.google.com"),
+                     lambda: self.event("", "bit.ly", "warning", "link", "bit.ly")):
+            for choice in ("allowed", "blocked", "later", "allowed"):
+                event = make()
+                self.assertEqual(self.center.offer(event), "", event.kind)
+                self.center.answer(event, choice)
+
+    def test_put_aside_can_be_opened_again(self):
+        first = self.event()
+        self.center.offer(first)
+        self.center.answer(first, "later")
+        self.assertTrue(self.center.reopen(first.event_id))
+        self.assertEqual((self.center.open, self.center.waiting()), ([first], 1))
+        self.assertFalse(self.center.reopen("unknown"))
+
+
+class SignatureTests(unittest.TestCase):
+    def test_answers_of_windows(self):
+        out = "Valid|Microsoft\nUnknownError|Self Made\nUnknownError|\nNotSigned|\nHashMismatch|Someone\n"
+        with mock.patch.object(core.subprocess, "run", return_value=mock.Mock(stdout=out)):
+            self.assertEqual(core.Signatures._check(list("abcde")),
+                             [(True, "Microsoft"), (False, ""), (None, ""), (False, ""), (False, "")])
+
+
+class MonitorTests(unittest.TestCase):
+    """The connection check never waits, never forgets a failed signature check, and looks again later."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.store = core.Store(Path(folder.name) / "s.json")
+        self.store.data["home"] = "IN"
+        self.program = Path(folder.name) / "x.exe"
+        self.program.write_bytes(b"x")
+        self.blocklist, self.signatures = core.BlockList(Path(folder.name) / "b.txt"), core.Signatures()
+        self.monitor = core.Monitor(self.store, self.blocklist, self.signatures)
+        process = mock.Mock(**{"name.return_value": "x.exe", "exe.return_value": str(self.program)})
+        for target, name, value in ((core.psutil, "net_connections", lambda kind: [Conn(Addr(RU, 443), 5)]), (core.psutil, "Process", lambda pid: process)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_failed_signature_check_is_repeated(self):
+        answers = [(None, ""), (None, ""), (False, "")]
+        with mock.patch.object(core.Signatures, "_check", side_effect=lambda paths: [answers.pop(0)]) as check, \
+                mock.patch.object(core.Signatures, "UNSURE_SECONDS", 0):
+            self.assertEqual(self.monitor.poll(), [])
+            check.assert_not_called()  # poll() itself never starts PowerShell
+            self.assertEqual([self.monitor.settle(), self.monitor.settle()], [[], []])
+            self.assertEqual([e.level for e in self.monitor.settle()], ["warning"])
+            self.assertEqual(self.monitor.settle(), [])
+
+    def test_signature_that_cannot_be_read_is_listed_in_the_end(self):
+        with mock.patch.object(core.Signatures, "_check", side_effect=lambda paths: [(None, "")]), \
+                mock.patch.object(core.Signatures, "UNSURE_SECONDS", 0):
+            self.monitor.poll()
+            found = [e for _ in range(core.Monitor.TRIES) for e in self.monitor.settle()]
+        self.assertEqual([e.level for e in found], ["notice"])
+        self.assertIn("could not be checked", found[0].reasons[-1])
+
+    def test_seen_again_after_a_while_and_when_newly_listed(self):
+        self.signatures._cache[self.signatures._key(str(self.program))] = (False, "")
+        self.assertEqual([len(self.monitor.poll()), len(self.monitor.poll())], [1, 0])
+        self.blocklist.parse(RU)
+        self.assertEqual([e.level for e in self.monitor.poll()], ["danger"])
+        self.assertEqual(self.monitor.poll(), [])
+        for seen in self.monitor.seen.values():
+            seen.last -= core.Monitor.FORGET_SECONDS
+        self.assertEqual(len(self.monitor.poll()), 1)
+
+
 class WatchTests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
@@ -550,13 +675,15 @@ class WatchTests(unittest.TestCase):
     def test_guard_does_not_warn_about_itself(self):
         store = core.Store(self.dir / "s.json")
         store.data["home"] = "IN"
-        signatures = mock.Mock(signed=mock.Mock(return_value=False))
+        signatures = mock.Mock(**{"known.return_value": False})
         for pid, listed, level in ((core.os.getpid(), False, "ok"), (core.os.getpid(), True, "danger"), (4321, False, "warning")):
             process = mock.Mock(exe=mock.Mock(return_value=r"C:\Users\a\Downloads\MalFusionGuard.exe"))
             process.name.return_value = "MalFusionGuard.exe"
             with mock.patch.object(core.psutil, "net_connections", return_value=[Conn(Addr(US, 443), pid)]), \
                     mock.patch.object(core.psutil, "Process", return_value=process):
-                events = core.Monitor(store, {US} if listed else set(), signatures).poll()
+                blocklist = core.BlockList(self.dir / "b.txt")
+                blocklist.addresses = {US} if listed else set()
+                events = core.Monitor(store, blocklist, signatures).poll()
             self.assertEqual([e.level for e in events], [level], (pid, listed))
 
     def test_store_app_is_checked_by_its_package(self):
@@ -693,6 +820,47 @@ class WatchTests(unittest.TestCase):
         a.stop()
         self.assertEqual(setting._read("AutoConfigURL"), "http://proxy.company/x.pac")
 
+    def test_link_questions_come_back_after_another_proxy(self):
+        """A VPN or another program may change the setting at any time. Guard must notice, and start again afterwards."""
+        a, _, _ = self.asker()
+        key = a.setting.key
+
+        def put(name, kind, value):
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as handle:
+                winreg.SetValueEx(handle, name, 0, kind, value)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as handle:
+            winreg.DeleteValue(handle, "AutoConfigURL")
+        self.assertEqual(a.keep(), "on")
+        self.assertTrue(a.setting.ours())
+        put("ProxyEnable", winreg.REG_DWORD, 1)
+        self.assertEqual(a.keep(), "taken")
+        self.assertFalse(a.setting.ours())  # the other proxy gets its traffic
+        put("ProxyEnable", winreg.REG_DWORD, 0)
+        self.assertEqual(a.keep(), "on")
+        a.stop()
+        self.assertEqual(a.keep(), "")
+        self.assertFalse(a.setting.ours())
+
+    def test_nobody_answered_is_reported(self):
+        a, _, asked = self.asker()
+        missed = []
+        a.over = missed.append
+        with mock.patch.object(asking, "WAIT_SECONDS", 0.2):
+            self.send(a, self.PLAIN)
+        self.assertEqual(missed, asked)
+
+    def test_idle_connection_ends_with_the_permission(self):
+        """Otherwise the browser would use the old connection for the next click, without a question."""
+        a, _, _ = self.asker(True)
+        near, far = socket.socketpair()
+        self.addCleanup(far.close)
+        a.connect = lambda *_args, **_kw: near
+        with mock.patch.object(asking, "IDLE_SECONDS", 0), mock.patch.object(asking, "GRANT_SECONDS", 0.3), \
+                socket.create_connection(("127.0.0.1", a.port), 20) as s:
+            s.sendall(b"CONNECT bit.ly:443 HTTP/1.1\r\n\r\n")
+            self.assertIn(b"200", s.recv(1000))
+            self.assertEqual(s.recv(1000), b"")
+
     # ---------------------------------------------------------------- bank page during remote access
     def test_bank_page_during_remote_access(self):
         tool = core.Event("", 0, "AnyDesk.exe", r"C:\x\AnyDesk.exe", 5, kind="remote", tool="AnyDesk")
@@ -718,7 +886,7 @@ class WatchTests(unittest.TestCase):
         signed = str(core.SYSTEM32 / "notepad.exe")
         s = core.Signatures()
         s.load_many([str(plain), signed, str(self.dir / "missing.exe")])
-        self.assertEqual(len(s._cache), 2)
+        self.assertEqual(len(s._cache) + len(s._unsure), 2)
         self.assertEqual(s.details(signed)[0], True)
         self.assertIn("Microsoft", s.details(signed)[1])
         self.assertIn(s.details(str(plain)), [(False, ""), (None, "")])

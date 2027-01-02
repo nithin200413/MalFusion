@@ -18,6 +18,26 @@ A small Windows program that watches this PC's internet connections and asks bef
 | You click **Block** for tracking links on the Blocked page | Grabify, IPLogger and their known disguised domains cannot be opened in any browser or app on this PC. Changes the Windows hosts file, so Windows asks for administrator approval |
 | "Ask about every foreign address" is on | Every foreign address asks |
 
+## When an alert appears, and when not
+
+Alerts open in one window in the corner of the screen where the mouse is. Every open alert is visible there at the same time, the most
+urgent one in full and the others as bars above it. Guard puts the window in front again every second without taking the keyboard
+away. If something still covers it (a game in full screen), Windows shows a notification and the icon next to the clock has a red dot.
+
+| You choose | What happens when it occurs again |
+|---|---|
+| Nothing yet | It joins the open alert |
+| **Allow this time** (address) | Quiet for at least an hour, and after that until the program is closed. Then Guard asks again |
+| **Allow this time** (remote session, screen sharing) | The next session or sharing is a new alert |
+| **Allow this time** (link) | The site passes for two minutes, then Guard asks again |
+| **Always allow** | No more alerts for it, until **Forget my Allow choices** under Settings |
+| **Block address** | The program gets a new alert if it contacts another suspicious address |
+| Closing the alert | It comes back after 10 minutes if it is still going on. A link is blocked. Double-click it under **Recent warnings** to open it at once |
+
+The **Connections** page says for every connection whether there was an alert and, if not, why. **Show a test alert** under Settings
+checks the window and the sound. Every check runs on its own, so a slow or failing one does not stop the others; if one does not work
+for a minute, the overview says **Protection is not complete** and names it. Errors are written to `errors.log` in Guard's settings folder.
+
 **Block address** adds Windows Firewall rules for that address, for all programs, after Windows asks for administrator
 approval. Undo it in the Blocked tab. Nothing is ever blocked without your click.
 
@@ -61,11 +81,12 @@ ends it too and opens the MalFusion website's `/safe-view`, which opens the link
 PC. **Allow this time** passes the connection on for two minutes. HTTPS is not decrypted: Guard sees the name of the site only. For
 a secure link it therefore reads the link from the browser's address bar after your click on **View safely**, and uses it only when it
 belongs to the stopped site. If it is not there, you paste the link on that page yourself. Switch it off on the **Blocked** page. The setting is per user, needs no
-administrator and is removed when Guard closes. If another proxy is already set, Guard does not touch it and cannot ask.
+administrator and is removed when Guard closes. While another proxy is set, Guard does not touch it and cannot ask; the **Blocked** page
+says so, and Guard starts asking by itself once that proxy is gone.
 
 ## Limits
 
-- It checks every 2 seconds and warns after a connection has started, so data may already have been sent, and very short
+- It checks every 1 to 2 seconds (a program it does not know yet also needs a signature check, usually 1 to 4 seconds) and warns after a connection has started, so data may already have been sent, and very short
   connections can be missed.
 - The country is where the address is registered, not necessarily where the server is. Foreign does not mean harmful.
   Your own country is taken from the region chosen in Windows.
